@@ -49,6 +49,9 @@ conn_struct = namedtuple('conn_struct', [
     'state',
     'server_seq',
     'client_seq',
+    'snd_una',
+    'snd_nxt',
+    'rcv_nxt',
     'expected_final_ack',
     'last_activity'
 ])
