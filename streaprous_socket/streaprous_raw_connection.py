@@ -49,9 +49,9 @@ conn_struct = namedtuple('conn_struct', [
     'state',
     'server_seq',
     'client_seq',
-    'snd_una',
-    'snd_nxt',
-    'rcv_nxt',
+    'snd_una', #Note
+    'snd_nxt', #Note
+    'rcv_nxt', #Note
     'expected_final_ack',
     'last_activity'
 ])
@@ -455,6 +455,9 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         state="LISTEN",
                         server_seq=2000,
                         client_seq=0,
+                        snd_una=2000, #Note
+                        snd_nxt=2000, #Note
+                        rcv_nxt=0, #Note
                         expected_final_ack=0,
                         last_activity=time.time()
                     )
@@ -498,6 +501,9 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         state="SYN_RCVD",
                         server_seq=server_seq,
                         client_seq=pkt_seq,
+                        snd_una=server_seq, #Note
+                        snd_nxt=server_seq + 1, #Note
+                        rcv_nxt=pkt_seq + 1, #Note
                         expected_final_ack=server_seq + 1,
                         last_activity=time.time()
                     )
@@ -536,7 +542,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                     print(f"[Streap_raw] accept: Received packet in handshake wait - SYN={syn_flag}, ACK={ack_flag}, Seq={pkt_seq}, Ack={pkt_ack}")
 
                     # Check if this is the final ACK (ACK only, no SYN)
-                    if syn_flag == 0 and ack_flag == 1:
+                    if (syn_flag == 0 and ack_flag == 1 and pkt_ack == session.expected_final_ack and pkt_seq == session.rcv_nxt): #Note
                         print(f"[Streap_raw] accept: handshake3 Received FIN-ACK from Client (Seq={pkt_seq}, Ack={pkt_ack})")
 
                         with connections_lock:
@@ -553,6 +559,9 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                                 state="ESTABLISHED",
                                 server_seq=pkt_ack,
                                 client_seq=pkt_seq,
+                                snd_una=pkt_ack, #Note
+                                snd_nxt=session.snd_nxt, #Note
+                                rcv_nxt=session.rcv_nxt, #Note
                                 expected_final_ack=session.expected_final_ack,
                                 last_activity=time.time()
                             )
@@ -577,7 +586,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                 continue
 
             # STEP 3 Exception handling: Capture FIN ACK on SYN queue ---
-            if session.state == "SYN_RCVD" and syn_flag == 0 and ack_flag == 1:
+            if session.state == "SYN_RCVD" and syn_flag == 0 and ack_flag == 1 and pkt_ack == session.expected_final_ack and pkt_seq == session.rcv_nxt: #Note
                 print(f"[Streap_raw] accept: handshake3 received Final ACK from Client on SYN queue (Seq={pkt_seq}, Ack={pkt_ack})")
                 print(f"[Streap_raw] accept: Fallback - got final ACK on SYN queue for {client_ip}:{client_port}")
 
@@ -595,6 +604,9 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         state="ESTABLISHED",
                         server_seq=pkt_ack,
                         client_seq=pkt_seq,
+                        snd_una=pkt_ack, #Note
+                        snd_nxt=session.snd_nxt, #Note
+                        rcv_nxt=session.rcv_nxt, #Note
                         expected_final_ack=session.expected_final_ack,
                         last_activity=time.time()
                     )
@@ -732,7 +744,12 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                     print(f"[Streap_raw] Received payload: {app_payload[:100]}...")
                     
                     # Send ACK for received data IMMEDIATELY (fast path)
-                    next_ack = pkt_seq + len(app_payload)
+                    # next_ack = pkt_seq + len(app_payload)
+                    # Only advance ACK for in-order data 
+                    if pkt_seq == session.rcv_nxt: #Note
+                        next_ack = session.rcv_nxt + len(app_payload) #Note
+                    else: #Note
+                        next_ack = session.rcv_nxt #Note
                     
                     ack_packet = build_tcp_packet(session.server_ip, client_ip, listen_port, client_port,
                                                   seq=session.server_seq, ack_seq=next_ack, ack=1)
@@ -797,7 +814,7 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
     try:
         bytes_sent = send_tcp_data_segment(
             s, listen_ip, client_ip, listen_port, client_port,
-            seq=session.server_seq, ack_seq=session.client_seq, payload=payload
+            seq=session.snd_nxt, ack_seq=session.rcv_nxt, payload=payload #Note
         )
         
         print(f"[Streap_raw] run_conn_send Sent {bytes_sent} bytes to {client_ip}:{client_port}")
@@ -806,7 +823,8 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
         with connections_lock:
             if client_key in connections:
                 connections[client_key] = session._replace(
-                    server_seq=session.server_seq + bytes_sent,
+                    server_seq=session.server_seq + bytes_sent, #Note
+                    snd_nxt=session.snd_nxt + bytes_sent, #Note
                     last_activity=time.time()
                 )
         
