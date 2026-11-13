@@ -18,7 +18,8 @@ This module provides a Request object to manage and persist
 request settings (cookies, auth, proxies).
 """
 from .dictionary import CaseInsensitiveDict
-
+import json as jsonlib
+from urllib.parse import urlencode
 class Request():
     """The fully mutable "class" `Request <Request>` object,
     containing the exact bytes that will be sent to the server.
@@ -81,7 +82,7 @@ class Request():
             if path == '/':
                 path = '/index.html'
         except Exception:
-            return None, None
+            return None, None, None
 
         return method, path, version
              
@@ -121,8 +122,12 @@ class Request():
         # self._raw_headers = ... 
         # self._raw_body =...
         # self.headers = ...
-        
-        self.prepare_headers(self._raw_headers)
+        # todo implement
+        self._raw_headers, self._raw_body = self.fetch_headers_body(request) 
+        self.headers = self.prepare_headers(self._raw_headers)  
+        self.body = self._raw_body 
+        # end implement
+        #self.prepare_headers(self._raw_headers)
         print("[Request] Parsed headers: {}".format(self.headers))
 
         #
@@ -131,17 +136,20 @@ class Request():
         #
         # TODO manage the webapp hook in this mounting point
         #
-        
-        if not routes == {}:
-            self.routes = routes
-            print("[Request] Routing METHOD {} path {}".format(self.method, self.path))
-            self.hook = routes.get((self.method, self.path))
+        # implement todo
+        if not (routes == {} or routes is None):  #DO: if not routes == {}: 
+            self.routes = routes #DO
+            route_path = (self.path or '').split('?', 1)[0] #DO
+            method = (self.method or "").upper()
+            print("[Request] Routing METHOD {} path {}".format(method, route_path))
+            self.hook = routes.get((method, route_path))
             print("[Request] Hook has request {}".format(request))
             #
             # self.hook manipulation goes here
             # ...
             #
-
+        #end implement
+        
         cookies = self.headers.get('cookie', '')
             #
             #  TODO: implement the cookie function here
@@ -150,29 +158,58 @@ class Request():
         return
 
     def prepare_body(self, data, files, json=None):
-        self.prepare_content_length(self.body)
+        # TODO 
+        # Implement todo
+        if self.headers is None:
+            self.headers = CaseInsensitiveDict()
+
+        body = None
+
+        if json is not None:
+            # JSON payload
+            body = jsonlib.dumps(json).encode("utf-8")
+            self.headers["Content-Type"] = "application/json"
+
+        elif data:
+            if isinstance(data, dict):
+                # HTML form style: a=1&b=2
+                body = urlencode(data).encode("utf-8")
+                self.headers["Content-Type"] = "application/x-www-form-urlencoded"
+            elif isinstance(data, str):
+                body = data.encode("utf-8")
+            else:
+                body = data          # already bytes
+        elif files:
+            # Bổ sung xử lý files nếu cần thiết (ví dụ: multipart/form-data) - TODO
+            pass    
+
         self.body = body
-        #
-        # TODO prepare the request authentication
-        #
-	# self.auth = ...
+        self.prepare_content_length(self.body)
+        # end implementation
         return
 
 
     def prepare_content_length(self, body):
-        self.headers["Content-Length"] = "0"
-        #
-        # TODO prepare the request authentication
-        #
-	# self.auth = ...
+        # TODO 
+        #Implement todo
+        print("Type of body:", type(body)) #Test debug: kiểm tra kiểu dữ liệu của body
+        if isinstance(body, str):
+            self.headers["Content-Length"] = str(len(body.encode('utf-8')))
+        elif isinstance(body, (bytes, bytearray)): #body is bytes (check if right!)
+            self.headers["Content-Length"] = str(len(body))
+        elif body is None:
+            self.headers["Content-Length"] = "0"
+        else:
+            raise TypeError("Cannot determine Content-Length for body of type {}".format(type(body)))
         return
-
+        #End implementation
 
     def prepare_auth(self, auth, url=""):
         #
         # TODO prepare the request authentication
         #
 	# self.auth = ...
+    # Nếu dùng theo cookie thì có thể bỏ qua phần này, hoặc implement nếu ko dùng cookie
         return
 
     def prepare_cookies(self, cookies):
