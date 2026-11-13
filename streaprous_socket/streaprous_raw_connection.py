@@ -27,6 +27,7 @@ import time
 import queue
 from collections import namedtuple
 import netifaces
+from requests import session
 
 # Import streaprout packet dispatcher functions
 from .streaprous_packet_dispatcher import (
@@ -746,38 +747,86 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                     # Send ACK for received data IMMEDIATELY (fast path)
                     # next_ack = pkt_seq + len(app_payload)
                     # Only advance ACK for in-order data 
-                    if pkt_seq == session.rcv_nxt: #Note
-                        next_ack = session.rcv_nxt + len(app_payload) #Note
-                    else: #Note
-                        next_ack = session.rcv_nxt #Note
+                    #if pkt_seq == session.rcv_nxt: #Note
+                        #DATA arrives in order
+                        #next_ack = session.rcv_nxt + len(app_payload) #Note
+                    #else: #Note
+                        #DATA is out of order or duplicated
+                        #next_ack = session.rcv_nxt #Note
                     
-                    ack_packet = build_tcp_packet(session.server_ip, client_ip, listen_port, client_port,
-                                                  seq=session.server_seq, ack_seq=next_ack, ack=1)
-                    ip_header = build_ip_header(session.server_ip, client_ip, socket.IPPROTO_TCP, len(ack_packet))
-                    s.sendto(ip_header + ack_packet, (client_ip, 0))
-                    print(f"[Streap_raw] Sent ACK for data (Ack={next_ack})")
+                    #ack_packet = build_tcp_packet(session.server_ip, client_ip, listen_port, client_port,
+                                                  #seq=session.snd_nxt, ack_seq=next_ack, ack=1) #Note
+                    #ip_header = build_ip_header(session.server_ip, client_ip, socket.IPPROTO_TCP, len(ack_packet))
+                    #s.sendto(ip_header + ack_packet, (client_ip, 0))
+                    #print(f"[Streap_raw] Sent ACK for data (Ack={next_ack})")
                     
                     # Update sequence numbers AFTER ACK sent
-                    with connections_lock:
-                        if client_key in connections:
-                            connections[client_key] = session._replace(
-                                server_seq=session.server_seq,
-                                client_seq=next_ack,
-                                last_activity=time.time()
-                            )
-                        
-                    # Return the received payload
-                    return app_payload
+                    #with connections_lock:
+                        #if client_key in connections:
+                            #current = connections[client_key] #Note
+                            #connections[client_key] = current._replace( #Note
+                                ##server_seq=session.server_seq,
+                                #client_seq=next_ack,
+                                #rcv_nxt=next_ack, #Note
+                                #last_activity=time.time()
+                            #)
+                    # Calculate ACK and update receive state atomically #Note
+                    with connections_lock: #Note
+                        current = connections.get(client_key) #Note
+
+                        if current is None: #Note
+                            continue #Note
+
+                        in_order = (pkt_seq == current.rcv_nxt) #Note
+
+                        if in_order: #Note
+                            next_ack = current.rcv_nxt + len(app_payload) #Note
+                        else: #Note
+                            next_ack = current.rcv_nxt #Note
+
+                        connections[client_key] = current._replace( #Note
+                            client_seq=next_ack, #Note
+                            rcv_nxt=next_ack, #Note
+                            last_activity=time.time() #Note
+                        )
+                        ack_seq_to_send = current.snd_nxt #Note
+
+                    # Send cumulative ACK #Note
+                    ack_packet = build_tcp_packet( #Note
+                        session.server_ip, client_ip, listen_port, client_port, #Note
+                        seq=ack_seq_to_send, #Note
+                        ack_seq=next_ack, #Note
+                        ack=1 #Note
+                    ) #Note
+                    ip_header = build_ip_header( #Note
+                        session.server_ip, client_ip, #Note
+                        socket.IPPROTO_TCP, len(ack_packet) #Note
+                    )
+                    s.sendto(ip_header + ack_packet, (client_ip, 0)) #Note
+
+                    print(f"[Streap_raw] Sent ACK for data (Ack={next_ack})") #Note
+                    # Return the received payload 
+                    #return app_payload
+                    #Deliver only in-order data to application
+                    if in_order: #Note
+                        return app_payload #Note
+
+                    #Out-of-order or duplicated data
+                    #Do not deliver to application, just ACK it
+                    continue
 
             # Handle pure ACK (no data)
             elif ack_flag and not syn_flag and not psh_flag and not has_data:
                 print(f"[Streap_raw] Received ACK from {client_ip}:{client_port} (Ack={pkt_ack})")
                 with connections_lock:
-                    if client_key in connections:
-                        connections[client_key] = session._replace(
-                            server_seq=pkt_ack,
-                            last_activity=time.time()
-                        )
+                    current = connections.get(client_key)
+
+                    if current is not None:
+                        if current.snd_una < pkt_ack <= current.snd_nxt:
+                            connections[client_key] = current._replace(
+                                snd_una=pkt_ack,
+                                last_activity=time.time()
+                            )
 
     except KeyboardInterrupt:
         print("\n[Streap_raw] Receive loop interrupted.")
@@ -785,7 +834,7 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
     except Exception as e:
         print(f"[Streap_raw] Error in run_conn_recv: {e}")
         return b""
-
+                    
 
 def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> int:
     """
