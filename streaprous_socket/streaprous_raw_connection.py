@@ -819,11 +819,14 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
             elif ack_flag and not syn_flag and not psh_flag and not has_data:
                 print(f"[Streap_raw] Received ACK from {client_ip}:{client_port} (Ack={pkt_ack})")
                 with connections_lock:
-                    if client_key in connections:
-                        connections[client_key] = session._replace(
-                            server_seq=pkt_ack,
-                            last_activity=time.time()
-                        )
+                    current = connections.get(client_key)
+
+                    if current is not None:
+                        if current.snd_una < pkt_ack <= current.snd_nxt:
+                            connections[client_key] = current._replace(
+                                snd_una=pkt_ack,
+                                last_activity=time.time()
+                            )
 
     except KeyboardInterrupt:
         print("\n[Streap_raw] Receive loop interrupted.")
@@ -831,7 +834,7 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
     except Exception as e:
         print(f"[Streap_raw] Error in run_conn_recv: {e}")
         return b""
-
+                    
 
 def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> int:
     """
