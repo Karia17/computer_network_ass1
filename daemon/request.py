@@ -41,7 +41,6 @@ class Request():
         "method",
         "url",
         "headers",
-        "body",
         "_raw_headers",
         "_raw_body",
         "reason",
@@ -57,7 +56,7 @@ class Request():
         #: HTTP URL to send the request to.
         self.url = None
         #: dictionary of HTTP headers.
-        self.headers = None
+        self.headers = CaseInsensitiveDict()
         #: HTTP path
         self.path = None        
         # The cookies set used to create Cookie header
@@ -72,6 +71,8 @@ class Request():
         self.routes = {}
         #: Hook point for routed mapped-path
         self.hook = None
+        self.version = None
+        self.query = ''
 
     def extract_request_line(self, request):
         try:
@@ -110,18 +111,19 @@ class Request():
 
         # Prepare the request line from the request header
         print("[Request] prepare request missg {}".format(request))
-        self.method, self.path, self.version = self.extract_request_line(request)
+        #DO
+        self.method, raw_path, self.version = self.extract_request_line(request)
+        if raw_path:
+            self.path, _, self.query = raw_path.partition('?')
+        else:
+            self.path, self.query = None, ''
+        # end DO
         print("[Request] {} path {} version {}".format(self.method, self.path, self.version))
 
         #
         # TODO:  Parse headers and body 
         # with self.fetch_headers_body(request)
         # and self.prepare_headers(self._raw_headers)
-        #
-
-        # self._raw_headers = ... 
-        # self._raw_body =...
-        # self.headers = ...
         # todo implement
         self._raw_headers, self._raw_body = self.fetch_headers_body(request) 
         self.headers = self.prepare_headers(self._raw_headers)  
@@ -139,12 +141,13 @@ class Request():
         # implement todo
         if not (routes == {} or routes is None):  #DO: if not routes == {}: 
             self.routes = routes #DO
-            route_path = (self.path or '').split('?', 1)[0] #DO
-            method = (self.method or "").upper()
-            print("[Request] Routing METHOD {} path {}".format(method, route_path))
-            self.hook = routes.get((method, route_path))
-            print("[Request] Hook has request {}".format(request))
-            #
+            if self.routes:
+                route_path = (self.path or '').split('?', 1)[0] #DO
+                method = (self.method or "").upper()
+                print("[Request] Routing METHOD {} path {}".format(method, route_path))
+                self.hook = self.routes.get(((self.method or "").upper(), self.path)) #DO
+                print("[Request] Hook has request {}".format(request))
+                #
             # self.hook manipulation goes here
             # ...
             #
@@ -154,7 +157,11 @@ class Request():
             #
             #  TODO: implement the cookie function here
             #        by parsing the header            #
-
+        self.cookies = {}
+        for cookie in cookies.split(';'):
+            key, separator, value = cookie.strip().partition('=')
+            if separator and key:
+                self.cookies[key] = value.strip()
         return
 
     def prepare_body(self, data, files, json=None):
@@ -213,4 +220,4 @@ class Request():
         return
 
     def prepare_cookies(self, cookies):
-            self.headers["Cookie"] = cookies
+        self.headers["Cookie"] = cookies
