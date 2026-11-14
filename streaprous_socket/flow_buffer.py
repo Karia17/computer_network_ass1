@@ -1,7 +1,7 @@
 """Per-connection send buffer and retransmission bookkeeping."""
 
 import time
-
+from . import constants
 
 class SendBufferManager:
     """Manage queued and unacknowledged TCP data for one connection.
@@ -15,12 +15,14 @@ class SendBufferManager:
     def __init__(
         self,
         initial_seq=0,
-        mss=1460,
-        max_segments=32,
-        rwnd=32 * 1460,
-        rto=1.0,
-        duplicate_ack_threshold=3,
+        mss=constants.MSS,
+        max_segments=constants.SND_WIN_SIZE,
+        rwnd=None,
+        rto=constants.INITIAL_RTO,
+        duplicate_ack_threshold=constants.DUP_ACK_THRESHOLD,
     ):
+        if rwnd is None:
+            rwnd = constants.RCV_WIN_SIZE * mss
         if initial_seq < 0:
             raise ValueError("initial_seq must be non-negative")
         if mss <= 0:
@@ -91,6 +93,15 @@ class SendBufferManager:
             free_slots -= 1
 
         return accepted
+
+    def has_unacked_data(self):
+        """Return True if any data remains unacknowledged."""
+        return bool(self.send_buffer)
+
+    @property
+    def seq_to_send(self):
+        """Return the sequence number of the next pending segment."""
+        return self._pending[0] if self._pending else self.highest_sent
 
     def can_send(self, cwnd):
         """Return whether the next queued segment fits rwnd and cwnd."""
@@ -171,7 +182,6 @@ class SendBufferManager:
         # Duplicate ACK: the receiver still needs the byte at snd_base.
         if ack_seq == self.snd_base:
             if window_changed: #Note
-                self.out_of_order_tracker.pop(ack_seq, None) #Note
                 return False, None #Note
             later_segment_in_flight = any(
                 seq > ack_seq and entry["sent_time"] is not None
