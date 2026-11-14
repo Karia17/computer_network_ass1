@@ -2,7 +2,7 @@
 
 import time
 import threading
-
+from . import constants
 
 class SendBufferManager:
     """Manage queued and unacknowledged TCP data for one connection.
@@ -16,12 +16,14 @@ class SendBufferManager:
     def __init__(
         self,
         initial_seq=0,
-        mss=1460,
-        max_segments=32,
-        rwnd=32 * 1460,
-        rto=1.0,
-        duplicate_ack_threshold=3,
+        mss=constants.MSS,
+        max_segments=constants.SND_WIN_SIZE,
+        rwnd=None,
+        rto=constants.INITIAL_RTO,
+        duplicate_ack_threshold=constants.DUP_ACK_THRESHOLD,
     ):
+        if rwnd is None:
+            rwnd = constants.RCV_WIN_SIZE * mss
         if initial_seq < 0:
             raise ValueError("initial_seq must be non-negative")
         if mss <= 0:
@@ -93,6 +95,15 @@ class SendBufferManager:
 
         return accepted
 
+    def has_unacked_data(self):
+        """Return True if any data remains unacknowledged."""
+        return bool(self.send_buffer)
+
+    @property
+    def seq_to_send(self):
+        """Return the sequence number of the next pending segment."""
+        return self._pending[0] if self._pending else self.highest_sent
+
     def can_send(self, cwnd):
         """Return whether the next queued segment fits rwnd and cwnd."""
         if cwnd < 0:
@@ -108,29 +119,49 @@ class SendBufferManager:
             and self.InFlight + size <= cwnd
         )
 
-    def get_next_packet_to_send(self, now=None):
-        """Mark the next queued segment as sent and return (seq, payload).
+    def get_next_packet_to_send(self, now=None): #Note
+        """Return the next queued segment without marking it as sent.
 
-        Call can_send(cwnd) first. Returns None if there is no unsent segment.
+        Call can_send(cwnd) first.
+        Returns (seq, payload), or None if no segment is pending.
         """
         if not self._pending:
             return None
 
-        seq = self._pending.pop(0)
+        seq = self._pending[0]
         entry = self.send_buffer[seq]
+
+        return seq, entry["payload"]
+
+    def mark_packet_sent(self, seq, now=None): #Note
+        """Mark a queued segment as sent after sendto() succeeds."""
+        if not self._pending or self._pending[0] != seq:
+            return False
+
+        entry = self.send_buffer.get(seq)
+        if entry is None:
+            return False
+
         current_time = time.monotonic() if now is None else now
 
+        # Remove the segment from the pending queue.
+        self._pending.pop(0)
+
+        # Record the successful send attempt.
         entry["sent_time"] = current_time
         entry["retries"] += 1
         self.timers[seq] = current_time + self.rto
 
+        # Update the number of unacknowledged bytes.
         self.InFlight += len(entry["payload"])
+
+        # Track the highest sequence number sent.
         self.highest_sent = max(
             self.highest_sent,
             seq + len(entry["payload"]),
         )
 
-        return seq, entry["payload"]
+        return True
 
     def on_ack_received(self, ack_seq, rcv_rwnd):
         """Process a cumulative ACK.
@@ -141,14 +172,18 @@ class SendBufferManager:
         if rcv_rwnd < 0:
             raise ValueError("rcv_rwnd must be non-negative")
 
-        self.rwnd = rcv_rwnd
-
         # Ignore stale ACKs and ACKs for data that has not been sent.
         if ack_seq < self.snd_base or ack_seq > self.highest_sent:
             return False, None
 
+        window_changed = (rcv_rwnd != self.rwnd) #Note
+
+        self.rwnd = rcv_rwnd #Note
+
         # Duplicate ACK: the receiver still needs the byte at snd_base.
         if ack_seq == self.snd_base:
+            if window_changed: #Note
+                return False, None #Note
             later_segment_in_flight = any(
                 seq > ack_seq and entry["sent_time"] is not None
                 for seq, entry in self.send_buffer.items()
@@ -214,23 +249,43 @@ class SendBufferManager:
 
         return True, None
 
-    def get_retransmission(self, seq, now=None):
-        """Mark a retained segment for retransmission and return (seq, payload).
+    def get_retransmission(self, seq, now=None): #Note
+        """Return an unacknowledged segment for retransmission.
 
-        Returns None if the segment is no longer in the send buffer.
-        The connection layer should send the returned payload using the same
-        sequence number.
+        Do not update its timer or retry count yet.
         """
         entry = self.send_buffer.get(seq)
+
         if entry is None:
             return None
 
-        current_time = time.monotonic() if now is None else now
-        entry["sent_time"] = current_time
-        entry["retries"] += 1
-        self.timers[seq] = current_time + self.rto
+        # Only retransmit segments that have already been sent.
+        if entry["sent_time"] is None:
+            return None
 
         return seq, entry["payload"]
+
+    def mark_retransmission_sent(self, seq, now=None): #Note
+        """Update retransmission state after sendto() succeeds."""
+        entry = self.send_buffer.get(seq)
+
+        if entry is None:
+            return False
+
+        # The segment must have been sent at least once.
+        if entry["sent_time"] is None:
+            return False
+
+        current_time = time.monotonic() if now is None else now
+
+        # Record the successful retransmission attempt.
+        entry["sent_time"] = current_time
+        entry["retries"] += 1
+
+        # Restart the retransmission timer.
+        self.timers[seq] = current_time + self.rto
+
+        return True
 
     def check_timeouts(self, now=None):
         """Return sequence numbers whose retransmission timers have expired."""
@@ -241,18 +296,22 @@ class SendBufferManager:
             if deadline <= current_time
         ]
 
-    def get_timed_out_packets(self, now=None):
-        """Return and re-arm all timed-out segments as (seq, payload) pairs."""
+    def get_timed_out_packets(self, now=None): #Note
+        """Return timed-out packets without updating their send state."""
         current_time = time.monotonic() if now is None else now
+
         timed_out = self.check_timeouts(current_time)
         packets = []
 
         for seq in timed_out:
-            packet = self.get_retransmission(seq, current_time)
+            packet = self.get_retransmission(seq)
+
             if packet is not None:
                 packets.append(packet)
 
         return packets
+
+
 
 
 class ReceiveBufferManager:
