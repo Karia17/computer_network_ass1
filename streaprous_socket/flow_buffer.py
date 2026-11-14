@@ -1,6 +1,7 @@
 """Per-connection send buffer and retransmission bookkeeping."""
 
 import time
+import threading
 
 
 class SendBufferManager:
@@ -252,3 +253,209 @@ class SendBufferManager:
                 packets.append(packet)
 
         return packets
+
+
+class ReceiveBufferManager:
+
+    def __init__(self, capacity: int, initial_seq: int):
+        if type(capacity) is not int or not 0 < capacity < 2**31:
+            raise ValueError("capacity must be an integer in 1..2**31-1")
+        if type(initial_seq) is not int or not 0 <= initial_seq < 2**32:
+            raise ValueError("initial_seq must be a 32-bit unsigned integer")
+
+        self.lock = threading.RLock()
+
+        self.recv_lock = threading.Lock()
+
+        self.capacity = capacity
+
+
+        self.read_seq = initial_seq
+        self.rcv_nxt = initial_seq
+
+
+        self.rcv_buffer = {}
+
+        self.fin_seq = None
+        self.fin_received = False
+
+    def get_rwnd(self) -> int:
+        """Số byte thực tế còn trống trong buffer."""
+        with self.lock:
+            return self.capacity - len(self.rcv_buffer)
+
+    def get_advertised_rwnd(self) -> int:
+        """Độ dài dải sequence Sender còn được gửi, ghi vào TCP window."""
+        with self.lock:
+            if self.fin_received:
+                return 0
+            right_edge = self.read_seq + self.capacity
+            window = max(0, right_edge - self.rcv_nxt)
+            return min(window, 65535)  
+
+    def get_ack(self) -> int:
+        """Cumulative ACK: byte đầu tiên còn thiếu, dưới dạng TCP 32 bit."""
+        with self.lock:
+            return self.rcv_nxt % (2**32)
+
+    def _unwrap(self, seq):
+        """Đổi sequence TCP quay vòng về vị trí byte gần rcv_nxt nhất."""
+        sequence_space = 2**32
+        distance = (seq - self.rcv_nxt) % sequence_space
+
+        if distance >= sequence_space // 2:
+            distance -= sequence_space
+
+        return self.rcv_nxt + distance
+
+    def discard(self):
+        """Giải phóng dữ liệu khi connection bị xóa."""
+        with self.lock:
+            self.rcv_buffer.clear()
+            self.read_seq = self.rcv_nxt
+            self.fin_seq = None
+            self.fin_received = False
+
+    def _advance_ack(self):
+        while self.rcv_nxt in self.rcv_buffer:
+            if self.fin_seq is not None and self.rcv_nxt >= self.fin_seq:
+                break
+            self.rcv_nxt += 1
+
+        if not self.fin_received and self.rcv_nxt == self.fin_seq:
+            self.fin_received = True
+            self.rcv_nxt += 1  # FIN chiếm một sequence, không phải byte dữ liệu.
+
+    def on_fin_arrived(self, seq: int):
+        """Ghi nhớ FIN hợp lệ; chờ đủ dữ liệu trước FIN rồi mới báo EOF."""
+        if type(seq) is not int or seq < 0:
+            raise ValueError("FIN seq must be a non-negative integer")
+        with self.lock:
+            seq = self._unwrap(seq)
+            if self.fin_received or self.fin_seq is not None:
+                return
+            window_end = self.rcv_nxt + self.get_advertised_rwnd()
+            if seq < self.rcv_nxt or seq >= window_end:
+                return
+
+            self.fin_seq = seq
+            self.rcv_buffer = {
+                pos: value for pos, value in self.rcv_buffer.items() if pos < seq
+            }
+            self._advance_ack()
+
+    def on_packet_arrived(self, seq: int, payload: bytes) -> tuple[str, int]:
+        """Nhận phần payload trong cửa sổ, bỏ byte trùng và cập nhật ACK."""
+        with self.lock:
+            if type(seq) is not int or seq < 0:
+                raise ValueError("seq must be a non-negative integer")
+            if type(payload) is not bytes:
+                raise TypeError("payload must be bytes")
+            seq = self._unwrap(seq)
+
+            if self.fin_received or not payload:
+                return "DUPLICATE", self.get_rwnd()
+
+            window_start = self.read_seq
+            window_end = min(self.read_seq + self.capacity, self.rcv_nxt + 65535)
+            packet_end = seq + len(payload)
+
+            if packet_end <= window_start:  
+                return "DUPLICATE", self.get_rwnd()
+            if seq >= window_end:
+                return "OUT_OF_WINDOW", self.get_rwnd()
+
+            start = max(seq, window_start)
+            end = min(packet_end, window_end)
+            if self.fin_seq is not None:
+                end = min(end, self.fin_seq)
+
+            new_bytes = {}
+            for pos in range(start, end):
+                if pos not in self.rcv_buffer:
+                    new_bytes[pos] = payload[pos - seq]
+
+            if not new_bytes:
+                return "DUPLICATE", self.get_rwnd()
+            if len(new_bytes) > self.get_rwnd():
+                return "BUFFER_FULL", self.get_rwnd()
+
+            self.rcv_buffer.update(new_bytes)
+            self._advance_ack()
+            return "ACCEPT", self.get_rwnd()
+
+    def read_stream(self) -> bytes:
+        """Trả các byte liên tục chưa đọc; bỏ chúng khỏi buffer để mở cửa sổ."""
+        with self.lock:
+            data = bytearray()
+            data_end = self.rcv_nxt
+            if self.fin_received:
+                data_end = self.fin_seq  
+            while self.read_seq < data_end:
+                value = self.rcv_buffer.pop(self.read_seq)
+                data.append(value)
+                self.read_seq += 1
+            return bytes(data)
+
+
+class SenderFlowControl:
+    def __init__(self, ack_seq, rwnd):
+        if not 0<= rwnd <= 65535: #2^16-1
+            raise ValueError("rwnd must be between 0 and 65535 bytes")
+        self._window_ack = ack_seq
+        self._rwnd = rwnd
+        self._version = 0
+        self._closed = False
+        self._changed = threading.Condition()
+
+    @property
+    def rwnd(self):
+        with self._changed:
+            return self._rwnd
+
+    def update_window(self, ack_seq, rwnd, snd_base, next_seq):
+        if not 0<= rwnd <=65535:
+            return False
+        if snd_base is None or next_seq is None:
+            return False
+
+        with self._changed:
+            if self._closed:
+                return False
+            if not snd_base <= ack_seq <= next_seq:
+                return False
+            if ack_seq < self._window_ack:
+                return False
+
+            self._window_ack = ack_seq
+            self._rwnd = rwnd
+            self._version +=1
+            self._changed.notify_all()
+            return True
+
+    def allowance(self, next_seq, requested):
+        if requested < 0:
+            raise ValueError("requested must not be negative")
+
+        with self._changed:
+            if self._closed:
+                raise ConnectionError("connection is closed")
+            right_edge = self._window_ack + self._rwnd
+            available = max(0, right_edge - next_seq)
+            return min(requested, available), self._version
+
+    def wait_for_update(self, version, timeout=None):
+        with self._changed:
+            changed = self._changed.wait_for(
+                lambda: self._closed or self._version != version,
+                timeout = timeout
+            )
+            if self._closed:
+                raise ConnectionError("connection is closed")
+            return changed
+
+    def close(self):
+        with self._changed:
+            self._closed = True
+            self._version +=1
+            self._changed.notify_all()
