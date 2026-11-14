@@ -21,6 +21,7 @@ based on incoming requests.
 The current version supports MIME type detection, content loading and header formatting
 """
 import datetime
+import json
 import os
 import mimetypes
 from .dictionary import CaseInsensitiveDict
@@ -76,6 +77,30 @@ class Response():
         "reason",
     ]
 
+
+    SUPPORTED_MIME_TYPES = {
+        'text/html': 'www/',
+        'text/plain': 'static/',
+        'text/css': 'static/',
+        'text/csv': 'static/',
+        'text/xml': 'static/',
+        'text/javascript': 'static/',
+
+        'application/json': 'apps/',
+        'application/xml': 'static/',
+        'application/zip': 'static/',
+        'application/octet-stream': 'apps/',
+        'application/javascript': 'static/',
+
+        'image/png': 'static/',
+        'image/jpeg': 'static/',
+        'image/gif': 'static/',
+        'image/webp': 'static/',
+
+        'video/mp4': 'static/',
+        'video/mpeg': 'static/',
+        'video/webm': 'static/',
+    }
 
     def __init__(self, request=None):
         """
@@ -148,7 +173,7 @@ class Response():
         :raises ValueError: If the MIME type is unsupported.
         """
         
-        base_dir = ""
+        base_dir = "" #xác định thư mục gốc dựa trên loại MIME
 
         # Validate header attr existence
         if not hasattr(self, "headers") or self.headers is None:
@@ -157,37 +182,14 @@ class Response():
         # Processing mime_type based on main_type and sub_type
         main_type, sub_type = mime_type.split('/', 1)
         print("[Response] Processing main_type={} sub_type={}".format(main_type,sub_type))
-        if main_type == 'text':
-            self.headers['Content-Type']='text/{}'.format(sub_type)
-            if sub_type == 'plain' or sub_type == 'css':
-                base_dir = BASE_DIR+"static/"
-            elif sub_type == 'html':
-                base_dir = BASE_DIR+"www/"
-            else:
-                handle_text_other(sub_type)
-        elif main_type == 'image':
-            base_dir = BASE_DIR+"static/"
-            self.headers['Content-Type']='image/{}'.format(sub_type)
-        elif main_type == 'application':
-            base_dir = BASE_DIR+"apps/"
-            self.headers['Content-Type']='application/{}'.format(sub_type)
-        #
-        #  TODO: process other mime_type
-        #        application/xml       
-        #        application/zip
-        #        ...
-        #        text/csv
-        #        text/xml
-        #        ...
-        #        video/mp4 
-        #        video/mpeg
-        #        ...
-        #
-        else:
-            raise ValueError("Invalid MEME type: main_type={} sub_type={}".format(main_type,sub_type))
-
+        # MIME type -> base directory mapping
+        mime_dirs = self.SUPPORTED_MIME_TYPES
+        if mime_type not in mime_dirs:
+            raise ValueError("Unsupported MIME type: {}".format(mime_type))
+        if main_type in ('text', 'application', 'image', 'video'):
+            self.headers['Content-Type'] = mime_type
+            base_dir = BASE_DIR+mime_dirs[mime_type]
         return base_dir
-
 
     def build_content(self, path, base_dir):
         """
@@ -199,7 +201,10 @@ class Response():
         :rtype tuple: (int, bytes) representing content length and content data.
         """
 
-        filepath = os.path.join(base_dir, path.lstrip('/'))
+        root = os.path.realpath(base_dir)
+        filepath = os.path.realpath(os.path.join(root, path.lstrip('/')))
+        if not filepath.startswith(root + os.sep):
+            return -1, b""
 
         print("[Response] Serving the object at location {}".format(filepath))
             #
@@ -225,7 +230,7 @@ class Response():
         :rtypes bytes: encoded HTTP response header.
         """
         # Ensure _content is set
-        if not hasattr(self, '_content') or self._content is None:
+        if not hasattr(self, '_content') or not self._content:
             self._content = b""
         
         content_length = len(self._content)
@@ -269,47 +274,46 @@ class Response():
             ).encode('utf-8')
 
 
+    
     def build_response(self, request, envelop_content=None):
-        """
-        Builds a full HTTP response including headers and content based on the request.
-
-        :params request (class:`Request <Request>`): incoming request object.
-
-        :rtype bytes: complete HTTP response using prepared headers and content.
-        """
-        print("[Response] Start build response with req {}".format(request))
-
-        path = request.path
-
-        mime_type = self.get_mime_type(path)
-        print("[Response] {} path {} mime_type {}".format(request.method, request.path, mime_type))
-
-        base_dir = ""
-
-        #If HTML, parse and serve embedded objects
-        if path.endswith('.html') or mime_type == 'text/html':
-            base_dir = self.prepare_content_type(mime_type = 'text/html')
-        elif mime_type == 'text/css':
-            base_dir = self.prepare_content_type(mime_type = 'text/css')
-        elif mime_type == 'application/json' or mime_type == 'application/octet-stream':
-            base_dir = self.prepare_content_type(mime_type = 'application/json')
-            envelop_content = ""
-
-        #
-        # TODO: add support objects
-        #
-        else:
+        if not request or not request.path:
             return self.build_notfound()
+        
+        print("[Response] Start build response with req {}".format(request))
+        if envelop_content is not None:
+            if isinstance(envelop_content, bytes):
+                content = envelop_content
+            elif isinstance(envelop_content, str):
+                content = envelop_content.encode("utf-8")
+            else:
+                content = json.dumps(envelop_content).encode("utf-8")
+            self.headers["Content-Type"] = "application/json"
+            self._content = content
+            return self.build_response_header(request) + content
+        path = request.path
+        mime_type = self.get_mime_type(path)
+
+        print("[Response] {} path {} mime_type {}".format(
+            request.method, path, mime_type
+        ))
+
+        # Check whether the MIME type is supported
+        if mime_type not in self.SUPPORTED_MIME_TYPES:
+            return self.build_notfound()
+
+        # Prepare content type and determine base directory
+        base_dir = self.prepare_content_type(mime_type)
 
         # Build content
         content_length, content = self.build_content(path, base_dir)
-        
+
         if content_length < 0:
             return self.build_notfound()
-        
+
         self._content = content
-        
+
         # Build response header
         header_bytes = self.build_response_header(request)
-        
+
         return header_bytes + content
+
