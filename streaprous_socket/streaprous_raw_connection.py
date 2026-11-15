@@ -436,6 +436,25 @@ def _close_sender_flow(session):
         session.flow_sender.close()
 
 
+def _is_valid_final_ack(session, packet, tcph):
+    """Check whether an ACK completes this pending handshake."""
+    src_port, dst_port, seq, ack = tcph[:4]
+    flags = tcph[5]
+
+    if not (flags & 0x10) or flags & (0x02 | 0x04):
+        return False
+
+    return (
+        session.state == "SYN_RCVD"
+        and socket.inet_ntoa(packet[12:16]) == session.client_ip
+        and socket.inet_ntoa(packet[16:20]) == session.server_ip
+        and src_port == session.client_port
+        and dst_port == session.server_port
+        and seq == (session.client_seq + 1) % (2**32)
+        and ack == session.expected_final_ack % (2**32)
+    )
+
+
 def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: str = None) -> conn_struct:
     """
     Accept a new connection by performing the 3-way handshake using raw sockets.
@@ -476,11 +495,16 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
             except queue.Empty:
                 continue
 
-            # Extract IP Header Length
+            # Reject incomplete headers before reading handshake fields.
+            if len(packet) < 20:
+                continue
             ihl = (packet[0] & 0x0F) * 4
             tcp_packet = packet[ihl:]
             
-            if len(tcp_packet) < 20:
+            if ihl < 20 or len(tcp_packet) < 20:
+                continue
+            header_len = (tcp_packet[12] >> 4) * 4
+            if not 20 <= header_len <= len(tcp_packet):
                 continue
 
             # Unpack the received TCP header
@@ -541,7 +565,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
 
                 # STEP 2: Reply SYN-ACK immediately
                 # Build TCP packet for SYN-ACK
-                next_ack = pkt_seq + 1
+                next_ack = (pkt_seq + 1) % (2**32)
                 syn_ack_packet = build_tcp_packet(send_ip, client_ip, listen_port, client_port,
                                                   seq=server_seq, ack_seq=next_ack, syn=1, ack=1)
                 ip_header = build_ip_header(send_ip, client_ip, socket.IPPROTO_TCP, len(syn_ack_packet))
@@ -580,11 +604,16 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         print(f"[Streap_raw] accept: Per-connection queue empty for {client_ip}:{client_port}, waiting...")
                         continue
 
-                    # Extract IP Header Length
+                    # The final ACK must contain complete IP/TCP headers.
+                    if len(packet) < 20:
+                        continue
                     ihl = (packet[0] & 0x0F) * 4
                     tcp_packet = packet[ihl:]
                     
-                    if len(tcp_packet) < 20:
+                    if ihl < 20 or len(tcp_packet) < 20:
+                        continue
+                    header_len = (tcp_packet[12] >> 4) * 4
+                    if not 20 <= header_len <= len(tcp_packet):
                         continue
 
                     # Unpack the received TCP header
@@ -609,6 +638,9 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                             if session.state != "SYN_RCVD":
                                 print(f"[Streap_raw] accept: Non handshake state for {client_ip}:{client_port}")
                                 break
+                            if not _is_valid_final_ack(session, packet, tcph):
+                                print("[Streap_raw] Ignoring invalid final ACK")
+                                continue
 
                             # Update connection to ESTABLISHED
                             connections[client_key] = _create_established_session(
@@ -643,6 +675,9 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                 with connections_lock:
                     if session.state != "SYN_RCVD":
                         print(f"[Streap_raw] accept: Non handshake state for {client_ip}:{client_port}")
+                        continue
+                    if not _is_valid_final_ack(session, packet, tcph):
+                        print("[Streap_raw] Ignoring invalid final ACK")
                         continue
 
                     # Update connection to ESTABLISHED
