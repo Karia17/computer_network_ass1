@@ -27,7 +27,7 @@ import time
 import queue
 from collections import namedtuple
 # import netifaces
-from .flow_buffer import ReceiveBufferManager
+from .flow_buffer import ReceiveBufferManager, SenderFlowControl
 from .constant import MSS, RCV_WIN_SIZE
 # Import streaprout packet dispatcher functions
 from .streaprous_packet_dispatcher import (
@@ -50,12 +50,14 @@ conn_struct = namedtuple('conn_struct', [
     'state',
     'server_seq',
     'client_seq',
-    'snd_una',
-    'snd_nxt',
+    'snd_base',
+    'next_seq',
     'rcv_nxt',
     'expected_final_ack',
-    'last_activity'
-])
+    'last_activity',
+    'send_buffer',
+    'flow_sender',
+], defaults=[None, None])
 
 
 # Global table to manage multiple connection
@@ -308,6 +310,10 @@ def clean_expired_connections(timeout=60):
             expired = [k for k, session in connections.items() if now - session.last_activity > timeout]
             for k in expired:
                 print(f"[Streap_raw] clean_expired_connections: Session [{k[0]}:{k[1]}] Connection timed out ({timeout}s inactivity). Remove connection.")
+                if connections[k].flow_sender is not None:
+                    connections[k].flow_sender.close()
+                if connections[k].send_buffer is not None:
+                    connections[k].send_buffer.clear()
                 del connections[k]
 
                 receiver = receive_buffers.pop(k, None)
@@ -466,8 +472,8 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         state="LISTEN",
                         server_seq=2000,
                         client_seq=0,
-                        snd_una=server_seq,
-                        snd_nxt=server_seq,
+                        snd_base=server_seq,
+                        next_seq=server_seq,
                         rcv_nxt=0,
                         expected_final_ack=0,
                         last_activity=time.time()
@@ -512,8 +518,8 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         state="SYN_RCVD",
                         server_seq=server_seq,
                         client_seq=pkt_seq,
-                        snd_una=server_seq,
-                        snd_nxt=server_seq + 1,
+                        snd_base=server_seq,
+                        next_seq=server_seq + 1,
                         rcv_nxt=(pkt_seq + 1) % (2**32),
                         expected_final_ack=server_seq + 1,
                         last_activity=time.time()
@@ -570,11 +576,13 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                                 state="ESTABLISHED",
                                 server_seq=pkt_ack,
                                 client_seq=pkt_seq,
-                                snd_una=pkt_ack,
-                                snd_nxt=pkt_ack,
+                                snd_base=pkt_ack,
+                                next_seq=pkt_ack,
                                 rcv_nxt=pkt_seq,
                                 expected_final_ack=session.expected_final_ack,
-                                last_activity=time.time()
+                                last_activity=time.time(),
+                                send_buffer={},
+                                flow_sender=SenderFlowControl(pkt_ack, tcph[6]),
                             )
                             receive_buffers[client_key] = ReceiveBufferManager(
                                 capacity=RCV_WIN_SIZE * MSS,
@@ -619,11 +627,13 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         state="ESTABLISHED",
                         server_seq=pkt_ack,
                         client_seq=pkt_seq,
-                        snd_una=pkt_ack,
-                        snd_nxt=pkt_ack,
+                        snd_base=pkt_ack,
+                        next_seq=pkt_ack,
                         rcv_nxt=pkt_seq,
                         expected_final_ack=session.expected_final_ack,
-                        last_activity=time.time()
+                        last_activity=time.time(),
+                        send_buffer={},
+                        flow_sender=SenderFlowControl(pkt_ack, tcph[6]),
                     )
                     receive_buffers[client_key] = ReceiveBufferManager(
                         capacity=RCV_WIN_SIZE * MSS,
@@ -737,15 +747,27 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
             if rst_flag:
                 print(f"[Streap_raw] Received RST from {client_ip}:{client_port}")
                 with connections_lock:
-                    connections.pop(client_key, None)
+                    old_session = connections.pop(client_key, None)
                     old_receiver = receive_buffers.pop(client_key, None)
+                    if old_session is not None and old_session.send_buffer is not None:
+                        old_session.send_buffer.clear()
 
+                if old_session is not None and old_session.flow_sender is not None:
+                    old_session.flow_sender.close()
                 if old_receiver is not None:
                     old_receiver.discard()
 
                 # Clean up packet queue
                 remove_packet_queue(client_key)
                 return b""
+
+            # Sender ACK/window processing also applies to DATA+ACK and FIN+ACK.
+            if ack_flag and not syn_flag:
+                process_sender_ack(client_key, pkt_ack, tcph[6])
+                with connections_lock:
+                    session = connections.get(client_key)
+                    if session is None:
+                        return b""
 
             # Handle FIN (connection close)
             if fin_flag:
@@ -802,7 +824,7 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
             # Update last activity
             with connections_lock:
                 if client_key in connections:
-                    connections[client_key] = session._replace(last_activity=time.time())
+                    connections[client_key] = connections[client_key]._replace(last_activity=time.time())
 
             # Handle data payload (PSH + ACK) or (ACK with data) - Fast path ACK
             # Some clients may not set PSH flag for small requests
@@ -854,12 +876,6 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
             # Handle pure ACK (no data)
             elif ack_flag and not syn_flag and not psh_flag and not has_data:
                 print(f"[Streap_raw] Received ACK from {client_ip}:{client_port} (Ack={pkt_ack})")
-                with connections_lock:
-                    if client_key in connections:
-                        connections[client_key] = session._replace(
-                            server_seq=pkt_ack,
-                            last_activity=time.time()
-                        )
 
     except KeyboardInterrupt:
         print("\n[Streap_raw] Receive loop interrupted.")
@@ -869,17 +885,49 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
         return b""
 
 
-def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> int:
+def process_sender_ack(client_key, ack_seq: int, peer_rwnd: int) -> int:
+    """Update peer window and release cumulatively acknowledged send bytes.
+
+    Equal ACKs may reopen the window. Stale ACKs and ACKs beyond next_seq
+    must not change the window or discard retained data.
     """
-    Send data on an established connection using raw sockets.
-    
-    Args:
-        s: Raw socket
-        conn_info: conn_struct tuple for the connection
-        payload: Bytes payload to send
-    
-    Returns:
-        int: Number of bytes sent, or -1 on error
+    with connections_lock:
+        current = connections.get(client_key)
+        if current is None or current.flow_sender is None or current.send_buffer is None:
+            return 0
+        if not current.snd_base <= ack_seq <= current.next_seq:
+            return 0
+        if not current.flow_sender.update_window(
+            ack_seq, peer_rwnd, current.snd_base, current.next_seq
+        ):
+            return 0
+
+        newly_acked = ack_seq - current.snd_base
+        for seq in list(current.send_buffer):
+            record = current.send_buffer[seq]
+            data = record["payload"]
+            if seq + len(data) <= ack_seq:
+                del current.send_buffer[seq]
+            elif seq < ack_seq:
+                remaining = record.copy()
+                remaining["payload"] = data[ack_seq - seq:]
+                del current.send_buffer[seq]
+                current.send_buffer[ack_seq] = remaining
+
+        connections[client_key] = current._replace(
+            snd_base=ack_seq, last_activity=time.time()
+        )
+        return newly_acked
+
+
+def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> int:
+    """Send up to the peer's available window, in chunks no larger than MSS.
+
+    Returns 0 if the peer window is closed, a possibly partial payload byte
+    count on success, or -1 on error. The caller retains the unsent suffix
+    and retries after the receive path processes an ACK/window update.
+    Use one sending caller per connection; this function does not wait for
+    ACKs, retransmit retained data, or implement congestion control.
     """
     client_ip = conn_info.client_ip
     client_port = conn_info.client_port
@@ -888,31 +936,65 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
     listen_port = conn_info.server_port
     
     with connections_lock:
-        if client_key not in connections:
+        session = connections.get(client_key)
+        receiver = receive_buffers.get(client_key)
+        if session is None or receiver is None:
             print(f"[Streap_raw] run_conn_send Connection not found for {client_ip}:{client_port}")
             return -1
-        session = connections[client_key]
-        receiver = receive_buffers[client_key]
-    
+        if session.flow_sender is None:
+            return -1
+        if session.send_buffer is None:
+            session = session._replace(send_buffer={})
+            connections[client_key] = session
+        send_buffer = session.send_buffer
+
+    total_sent = 0
     try:
-        bytes_sent = send_tcp_data_segment(
-            s, listen_ip, client_ip, listen_port, client_port,
-            seq=session.server_seq, ack_seq=session.client_seq, payload=payload,
-            window=receiver.get_advertised_rwnd()
-        )
-        
-        print(f"[Streap_raw] run_conn_send Sent {bytes_sent} bytes to {client_ip}:{client_port}")
-        
-        # Update sequence numbers
-        with connections_lock:
-            if client_key in connections:
-                connections[client_key] = session._replace(
-                    server_seq=session.server_seq + bytes_sent,
-                    last_activity=time.time()
+        while total_sent < len(payload):
+            with connections_lock:
+                current = connections.get(client_key)
+                if current is None or current.send_buffer is not send_buffer:
+                    return -1
+                next_seq = current.next_seq
+                requested = min(MSS, len(payload) - total_sent)
+                allowed, _ = current.flow_sender.allowance(next_seq, requested)
+                if allowed == 0:
+                    return total_sent
+                chunk = payload[total_sent:total_sent + allowed]
+                send_buffer[next_seq] = {"payload": chunk}
+                connections[client_key] = current._replace(
+                    server_seq=next_seq + len(chunk),
+                    next_seq=next_seq + len(chunk),
+                    last_activity=time.time(),
                 )
-        
-        return bytes_sent
-        
+
+            try:
+                # Peer rwnd limits sending; local rwnd is advertised on the wire.
+                bytes_sent = send_tcp_data_segment(
+                    s, listen_ip, client_ip, listen_port, client_port,
+                    seq=next_seq, ack_seq=receiver.get_ack(), payload=chunk,
+                    window=receiver.get_advertised_rwnd(),
+                )
+            except Exception:
+                with connections_lock:
+                    current = connections.get(client_key)
+                    if (current is not None and current.send_buffer is send_buffer
+                            and current.next_seq == next_seq + len(chunk)
+                            and current.snd_base <= next_seq):
+                        send_buffer.pop(next_seq, None)
+                        connections[client_key] = current._replace(
+                            server_seq=next_seq, next_seq=next_seq
+                        )
+                raise
+
+            total_sent += bytes_sent
+            with connections_lock:
+                current = connections.get(client_key)
+                if current is None or current.send_buffer is not send_buffer:
+                    return -1
+
+        print(f"[Streap_raw] run_conn_send Sent {total_sent} bytes to {client_ip}:{client_port}")
+        return total_sent
     except Exception as e:
         print(f"[Streap_raw] run_conn_send Error in run_conn_send: {e}")
         return -1
@@ -953,9 +1035,13 @@ def close_connection(s: socket.socket, conn_info: conn_struct):
                 )
     finally:
         with connections_lock:
-            connections.pop(client_key, None)
+            old_session = connections.pop(client_key, None)
             old_receiver = receive_buffers.pop(client_key, None)
+            if old_session is not None and old_session.send_buffer is not None:
+                old_session.send_buffer.clear()
 
+        if old_session is not None and old_session.flow_sender is not None:
+            old_session.flow_sender.close()
         if old_receiver is not None:
             old_receiver.discard()
 
@@ -970,6 +1056,12 @@ def close_all_connections():
 
         for receiver in receive_buffers.values():
             receiver.discard()
+
+        for session in connections.values():
+            if session.flow_sender is not None:
+                session.flow_sender.close()
+            if session.send_buffer is not None:
+                session.send_buffer.clear()
 
         receive_buffers.clear()
         connections.clear()

@@ -1,0 +1,9 @@
+# Keep tests and their local reports on this machine.
+/test/
+/tests/
+/test_*.py
+docs
+__pycache__/
+*.py[cod]
+/.venv/
+/tmp/receiver-audit/
