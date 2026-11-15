@@ -69,7 +69,7 @@ class HttpAdapter:
         "raw_socket",
     ]
 
-    def __init__(self, ip, port, conn, connaddr, routes):
+    def __init__(self, ip=None, port=None, conn=None, connaddr=None, routes=None):
         """
         Initialize a new HttpAdapter instance.
 
@@ -133,7 +133,24 @@ class HttpAdapter:
                 #
                 # TODO: handle for App hook here
                 #
-                response = b""
+                hook_res = req.hook(req.headers, req.body)
+                if inspect.iscoroutine(hook_res):
+                    hook_res = asyncio.run(hook_res)
+                if isinstance(hook_res, dict):
+                    import json
+                    body_bytes = json.dumps(hook_res).encode("utf-8")
+                elif isinstance(hook_res, str):
+                    body_bytes = hook_res.encode("utf-8")
+                elif isinstance(hook_res, bytes):
+                    body_bytes = hook_res
+                else:
+                    body_bytes = str(hook_res).encode("utf-8")
+                response = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: " + str(len(body_bytes)).encode("utf-8") + b"\r\n"
+                    b"Connection: close\r\n\r\n" + body_bytes
+                )
             else:
                 # Build response
                 response = resp.build_response(req)
@@ -165,12 +182,26 @@ class HttpAdapter:
         print("[HttpAdapter] Invoke handle_client_raw for {}:{}".format(conn_info.client_ip, conn_info.client_port))
 
         # Receive data using streaprous raw connection
-        data = run_conn_recv(raw_socket, conn_info)
+        data = b""
+        while True:
+            chunk = run_conn_recv(raw_socket, conn_info)
+            if not chunk:
+                close_connection(raw_socket, conn_info)
+                return
+            data += chunk
+            if b"\r\n\r\n" not in data:
+                continue
+            headers, body = data.split(b"\r\n\r\n", 1)
+            content_length = 0
+            for line in headers.split(b"\r\n")[1:]:
+                name, separator, value = line.partition(b":")
+                if separator and name.strip().lower() == b"content-length":
+                    content_length = int(value.strip())
+                    if content_length < 0:
+                        raise ValueError("negative Content-Length")
+            if len(body) >= content_length:
+                break
         
-        if not data:
-            print("[HttpAdapter] No data received or connection closed")
-            return
-
         # Prepare request
         msg = data.decode("utf-8")
         req.prepare(msg, routes)
@@ -180,7 +211,28 @@ class HttpAdapter:
             #
             # TODO: handle for App hook here
             #
-            response = ""
+            try:
+                hook_res = req.hook(req.headers, req.body)
+                if inspect.iscoroutine(hook_res):
+                    hook_res = asyncio.run(hook_res)
+                if isinstance(hook_res, dict):
+                    import json
+                    body_bytes = json.dumps(hook_res).encode("utf-8")
+                elif isinstance(hook_res, str):
+                    body_bytes = hook_res.encode("utf-8")
+                elif isinstance(hook_res, bytes):
+                    body_bytes = hook_res
+                else:
+                    body_bytes = str(hook_res).encode("utf-8")
+                response = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: " + str(len(body_bytes)).encode("utf-8") + b"\r\n"
+                    b"Connection: close\r\n\r\n" + body_bytes
+                )
+            except Exception as e:
+                print(f"[HttpAdapter] Error executing hook: {e}")
+                response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
         else:
             # Build response - returns bytes
             response = resp.build_response(req)
@@ -191,15 +243,17 @@ class HttpAdapter:
         #
         # TODO run_conn_send packet
         # run_conn_send(..)
+        run_conn_send(raw_socket, conn_info, response)
         
         # Wait longer to ensure response is transmitted, client processes it, and sends ACK
         import time
-        time.sleep(5.0)
+        time.sleep(0.5)
         
         # Close connection with FIN packet
         #
         # TODO run_conn_send packet
         # close_connection(...)
+        close_connection(raw_socket, conn_info)
 
     async def handle_client_coroutine(self, reader, writer):
         """
@@ -218,12 +272,11 @@ class HttpAdapter:
         # Response handler
         resp = self.response
 
-        print("[HttpAdapter] Invoke handle_client_coroutine connection {})".format(addr))
         addr = writer.get_extra_info("peername")
+        print("[HttpAdapter] Invoke handle_client_coroutine connection {})".format(addr))
 
         # TODO Handle the request asynchronously
         msg = await reader.read(1024)
-
 
         req.prepare(msg.decode("utf-8"), routes={})
 
@@ -232,11 +285,32 @@ class HttpAdapter:
             #
             # TODO: handle for App hook here
             #
-            response = ""
-
-        # Build response
-        #print("[HttpAdapter] Start **ASYNC** build_response with type {}".format(type(req)))
-        response = resp.build_response(req)
+            try:
+                hook_res = req.hook(req.headers, req.body)
+                if inspect.iscoroutine(hook_res):
+                    hook_res = await hook_res
+                if isinstance(hook_res, dict):
+                    import json
+                    body_bytes = json.dumps(hook_res).encode("utf-8")
+                elif isinstance(hook_res, str):
+                    body_bytes = hook_res.encode("utf-8")
+                elif isinstance(hook_res, bytes):
+                    body_bytes = hook_res
+                else:
+                    body_bytes = str(hook_res).encode("utf-8")
+                response = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: " + str(len(body_bytes)).encode("utf-8") + b"\r\n"
+                    b"Connection: close\r\n\r\n" + body_bytes
+                )
+            except Exception as e:
+                print(f"[HttpAdapter] Error executing async hook: {e}")
+                response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
+        else:
+            # Build response
+            #print("[HttpAdapter] Start **ASYNC** build_response with type {}".format(type(req)))
+            response = resp.build_response(req)
 
         # Send all the response asynchronously
         writer.write(response)
