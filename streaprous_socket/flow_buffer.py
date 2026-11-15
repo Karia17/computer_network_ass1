@@ -1,6 +1,5 @@
 import time
 import threading
-
 try:
     from . import constant as constants
 except ImportError:
@@ -47,189 +46,220 @@ class SendBufferManager:
         self._pending = []
         self.InFlight = 0
         self.out_of_order_tracker = {}
+        self.lock = threading.RLock()
 
     def push_data(self, payload):
         """Enqueue payload bytes into segments of size MSS."""
         if not isinstance(payload, (bytes, bytearray)):
             raise TypeError("payload must be bytes")
+        with self.lock:
+            free_slots = self.N - len(self.send_buffer)
+            if not payload or free_slots <= 0:
+                return 0
 
-        free_slots = self.N - len(self.send_buffer)
-        if not payload or free_slots <= 0:
-            return 0
+            accepted = 0
+            offset = 0
 
-        accepted = 0
-        offset = 0
+            while offset < len(payload) and free_slots > 0:
+                chunk = bytes(payload[offset:offset + self.MSS])
+                seq = self.next_seq
 
-        while offset < len(payload) and free_slots > 0:
-            chunk = bytes(payload[offset:offset + self.MSS])
-            seq = self.next_seq
+                self.send_buffer[seq] = {
+                    "payload": chunk,
+                    "length": len(chunk),
+                    "is_acked": False,
+                    "sent_time": None,
+                    "retries": 0,
+                }
+                self._pending.append(seq)
 
-            self.send_buffer[seq] = {
-                "payload": chunk,
-                "length": len(chunk),
-                "is_acked": False,
-                "sent_time": None,
-                "retries": 0,
-            }
-            self._pending.append(seq)
+                chunk_len = len(chunk)
+                self.next_seq += chunk_len
+                accepted += chunk_len
+                offset += chunk_len
+                free_slots -= 1
 
-            chunk_len = len(chunk)
-            self.next_seq += chunk_len
-            accepted += chunk_len
-            offset += chunk_len
-            free_slots -= 1
-
-        return accepted
-
+            return accepted
+    
     def has_unacked_data(self):
-        return bool(self.send_buffer)
+        with self.lock:
+            return bool(self.send_buffer)
 
     @property
     def seq_to_send(self):
-        return self._pending[0] if self._pending else self.highest_sent
+        with self.lock:
+            return self._pending[0] if self._pending else self.highest_sent
 
     def can_send(self, cwnd):
         """Check if sending next segment is allowed by rwnd and cwnd."""
         if cwnd < 0:
             raise ValueError("cwnd must be non-negative")
-        if not self._pending:
-            return False
+        with self.lock:
+            if not self._pending:
+                return False
 
-        seq = self._pending[0]
-        size = len(self.send_buffer[seq]["payload"])
+            seq = self._pending[0]
+            size = len(self.send_buffer[seq]["payload"])
 
-        cwnd_bytes = cwnd
-        rwnd_bytes = self.rwnd
-
-        return (self.InFlight + size <= rwnd_bytes and
-                self.InFlight + size <= cwnd_bytes)
+            return (self.InFlight + size <= self.rwnd
+                    and self.InFlight + size <= cwnd )
 
     def get_next_packet_to_send(self, now=None):
-        if not self._pending:
-            return None
-        seq = self._pending[0]
-        return seq, self.send_buffer[seq]["payload"]
+        with self.lock:
+            if not self._pending:
+                return None
+            seq = self._pending[0]
+            return seq, self.send_buffer[seq]["payload"]
 
-    def mark_packet_sent(self, seq, now=None):
-        """Mark segment sent and update timers and in-flight bytes."""
-        current_time = time.monotonic() if now is None else now
+    def mark_packet_sent(self, seq, now=None): #Note
+        """Mark a queued segment as sent after sendto() succeeds."""
+        with self.lock:
+            if not self._pending or self._pending[0] != seq:
+                return False
 
-        if self._pending and self._pending[0] == seq:
+            entry = self.send_buffer.get(seq)
+            if entry is None or entry.get("sent_time") is not None:
+                return False
+
+            payload = entry.get("payload")
+            if not isinstance(payload, (bytes, bytearray)) or not payload:
+                return False
+            current_time = time.monotonic() if now is None else now
+
+            # Remove the segment from the pending queue.
             self._pending.pop(0)
-        elif seq not in self.send_buffer or self.send_buffer[seq].get("sent_time") is not None:
-            return False
 
-        entry = self.send_buffer.get(seq)
-        if entry is None:
-            return False
+            # Record the successful send attempt.
+            entry["sent_time"] = current_time
+            entry["retries"] = entry.get("retries", 0) + 1
+            self.timers[seq] = current_time + self.rto
 
-        entry["sent_time"] = current_time
-        entry["retries"] = entry.get("retries", 0) + 1
-        self.timers[seq] = current_time + self.rto
-        self.InFlight += len(entry["payload"])
-        self.highest_sent = max(self.highest_sent, seq + len(entry["payload"]))
-        return True
+            # Update the number of unacknowledged bytes.
+            self.InFlight += len(payload)
+
+            # Track the highest sequence number sent.
+            self.highest_sent = max(
+                self.highest_sent,
+                seq + len(payload),
+            )
+
+            return True
 
     def on_ack_received(self, ack_seq, rcv_rwnd):
         """Process cumulative ACK; return (is_new_ack, loss_seq)."""
-        if rcv_rwnd < 0:
-            raise ValueError("rcv_rwnd must be non-negative")
+        with self.lock:
+            if rcv_rwnd < 0:
+                raise ValueError("rcv_rwnd must be non-negative")
 
-        if ack_seq < self.snd_base or ack_seq > self.highest_sent:
-            return False, None
-
-        window_changed = (rcv_rwnd != self.rwnd)
-        self.rwnd = rcv_rwnd
-
-        if ack_seq == self.snd_base:
-            if window_changed:
-                return False, None
-            has_inflight = any(s > ack_seq and e["sent_time"] is not None for s, e in self.send_buffer.items())
-            if not has_inflight:
+            if ack_seq < self.snd_base or ack_seq > self.highest_sent:
                 return False, None
 
-            count = self.out_of_order_tracker.get(ack_seq, 0) + 1
-            self.out_of_order_tracker[ack_seq] = count
-            self.dup_ack_count = count
+            window_changed = (rcv_rwnd != self.rwnd)
+            self.rwnd = rcv_rwnd
 
-            if count == self.duplicate_ack_threshold:
-                return False, ack_seq
-            return False, None
+            if ack_seq == self.snd_base:
+                if window_changed:
+                    return False, None
+                has_inflight = any(seq > ack_seq and entry["sent_time"] is not None for seq, entry in self.send_buffer.items())
+                if not has_inflight:
+                    return False, None
 
-        acked_bytes = ack_seq - self.snd_base
-        self.dup_ack_count = 0
-        new_buf, new_timers, new_pending = {}, {}, []
+                count = self.out_of_order_tracker.get(ack_seq, 0) + 1
+                self.out_of_order_tracker[ack_seq] = count
+                self.dup_ack_count = count  #CHECK THIS LINE!!
 
-        for seq, entry in sorted(self.send_buffer.items()):
-            payload = entry["payload"]
-            end_seq = seq + len(payload)
+                if count == self.duplicate_ack_threshold:
+                    return False, ack_seq
+                return False, None
 
-            if end_seq <= ack_seq:
-                continue
+            acked_bytes = ack_seq - self.snd_base
+            self.dup_ack_count = 0
+            new_buf, new_timers, new_pending = {}, {}, []
 
-            if seq < ack_seq < end_seq:
-                trim = ack_seq - seq
-                remaining = payload[trim:]
-                new_seq = ack_seq
+            for seq, entry in sorted(self.send_buffer.items()):
+                payload = entry["payload"]
+                end_seq = seq + len(payload)
 
-                updated = dict(entry)
-                updated["payload"] = remaining
-                updated["length"] = len(remaining)
-                new_buf[new_seq] = updated
+                if end_seq <= ack_seq:
+                    continue
 
+                if seq < ack_seq < end_seq:
+                    trim = ack_seq - seq
+                    remaining = payload[trim:]
+                    new_seq = ack_seq
+
+                    updated = dict(entry)
+                    updated["payload"] = remaining
+                    updated["length"] = len(remaining)
+                    new_buf[new_seq] = updated
+
+                    if seq in self.timers:
+                        new_timers[new_seq] = self.timers[seq]
+                    if seq in self._pending:
+                        new_pending.append(new_seq)
+                    continue
+
+                new_buf[seq] = entry
                 if seq in self.timers:
-                    new_timers[new_seq] = self.timers[seq]
+                    new_timers[seq] = self.timers[seq]
                 if seq in self._pending:
-                    new_pending.append(new_seq)
-                continue
+                    new_pending.append(seq)
 
-            new_buf[seq] = entry
-            if seq in self.timers:
-                new_timers[seq] = self.timers[seq]
-            if seq in self._pending:
-                new_pending.append(seq)
+            self.send_buffer = new_buf
+            self.timers = new_timers
+            self._pending = new_pending
+            self.InFlight = max(0, self.InFlight - acked_bytes)
+            self.snd_base = ack_seq
 
-        self.send_buffer = new_buf
-        self.timers = new_timers
-        self._pending = new_pending
-        self.InFlight = max(0, self.InFlight - acked_bytes)
-        self.snd_base = ack_seq
+            self.out_of_order_tracker = {
+                seq: count for seq, count in self.out_of_order_tracker.items() if seq >= self.snd_base
+            }
 
-        self.out_of_order_tracker = {
-            s: c for s, c in self.out_of_order_tracker.items() if s >= self.snd_base
-        }
-
-        return True, None
-
+            return True, None
+    
     def get_retransmission(self, seq, now=None):
-        entry = self.send_buffer.get(seq)
-        if entry is None or entry["sent_time"] is None:
-            return None
-        return seq, entry["payload"]
+        with self.lock:
+            entry = self.send_buffer.get(seq)
+            if entry is None or entry["sent_time"] is None:
+                return None
+            return seq, entry["payload"]
 
     def mark_retransmission_sent(self, seq, now=None):
-        entry = self.send_buffer.get(seq)
-        if entry is None or entry["sent_time"] is None:
-            return False
+        with self.lock:
+            entry = self.send_buffer.get(seq)
+            if entry is None or entry["sent_time"] is None:
+                return False
 
-        current_time = time.monotonic() if now is None else now
-        entry["sent_time"] = current_time
-        entry["retries"] = entry.get("retries", 0) + 1
-        self.timers[seq] = current_time + self.rto
-        return True
-
+            current_time = time.monotonic() if now is None else now
+            entry["sent_time"] = current_time
+            entry["retries"] = entry.get("retries", 0) + 1
+            self.timers[seq] = current_time + self.rto
+            return True
+    
     def check_timeouts(self, now=None):
-        current_time = time.monotonic() if now is None else now
-        return [seq for seq, deadline in self.timers.items() if deadline <= current_time]
+        with self.lock:
+            current_time = time.monotonic() if now is None else now
+            return [seq for seq, deadline in self.timers.items() if deadline <= current_time]
 
-    def get_timed_out_packets(self, now=None):
-        current_time = time.monotonic() if now is None else now
-        timed_out = self.check_timeouts(current_time)
-        return [(s, self.send_buffer[s]["payload"]) for s in timed_out if s in self.send_buffer]
+    def get_timed_out_packets(self, now=None): #Note
+        """Return timed-out packets without updating their send state."""
+        with self.lock:
+            current_time = time.monotonic() if now is None else now
+
+            timed_out = self.check_timeouts(current_time)
+            packets = []
+
+            for seq in timed_out:
+                packet = self.get_retransmission(seq)
+
+                if packet is not None:
+                    packets.append(packet)
+
+            return packets
 
     def get_inflight(self):
-        return self.InFlight
-
+        with self.lock:
+            return self.InFlight
 
 class ReceiveBufferManager:
     """Manages receive window, cumulative ACK, and out-of-order reassembly."""
