@@ -1,0 +1,357 @@
+\documentclass[12pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[english]{babel}
+\usepackage{geometry}
+\geometry{
+    a4paper,
+    total={165mm,245mm},
+    left=25mm,
+    right=20mm,
+    top=25mm,
+    bottom=25mm
+}
+
+\usepackage{graphicx}
+\usepackage{grffile}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{float}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{shapes.geometric, arrows.meta, positioning, calc}
+\usepackage[colorlinks=true, linkcolor=blue!75!black, citecolor=blue!75!black, urlcolor=blue!75!black]{hyperref}
+
+% Palette
+\definecolor{bkblue}{RGB}{0, 75, 141}
+\definecolor{codebg}{RGB}{248, 249, 250}
+\definecolor{codecomment}{RGB}{40, 140, 40}
+\definecolor{codekeyword}{RGB}{0, 70, 150}
+
+\lstdefinestyle{cleanpython}{
+    backgroundcolor=\color{codebg},   
+    commentstyle=\color{codecomment}\itshape,
+    keywordstyle=\color{codekeyword}\bfseries,
+    numberstyle=\tiny\color{gray},
+    basicstyle=\ttfamily\footnotesize,
+    breakatwhitespace=false,         
+    breaklines=true,                 
+    captionpos=b,                    
+    keepspaces=true,                 
+    numbers=left,                    
+    numbersep=6pt,                  
+    showspaces=false,                
+    showstringspaces=false,
+    showtabs=false,                  
+    tabsize=4,
+    frame=single,
+    rulecolor=\color{black!15}
+}
+\lstset{style=cleanpython}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\slshape Computer Networks (CO3094) -- Socket Implementation Documentation}
+\fancyhead[R]{\small\thepage}
+\fancyfoot[C]{\footnotesize Ho Chi Minh City University of Technology (HCMUT - VNU-HCM)}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\footrulewidth}{0.3pt}
+
+\begin{document}
+
+% ==============================================================================
+% COVER PAGE
+% ==============================================================================
+\begin{titlepage}
+    \begin{center}
+        \large \textbf{VIETNAM NATIONAL UNIVERSITY -- HO CHI MINH CITY}\\
+        \textbf{HO CHI MINH CITY UNIVERSITY OF TECHNOLOGY}\\
+        \textbf{FACULTY OF COMPUTER SCIENCE AND ENGINEERING}
+        \vspace{0.8cm}
+        
+        \begin{figure}[H]
+            \centering
+            % Campus logo in Overleaf workspace: "trong suốt.png"
+            \includegraphics[width=0.28\textwidth]{"trong suốt.png"}
+        \end{figure}
+        \vspace{0.6cm}
+
+        {\color{bkblue}\rule{\linewidth}{1.5pt}} \\[0.4cm]
+        {\LARGE \bfseries SOCKET IMPLEMENTATION DOCUMENTATION}\\[0.3cm]
+        {\large \bfseries COURSE: COMPUTER NETWORKS (CO3094 / CO3093)}\\[0.3cm]
+        {\Large \bfseries User-Space Streaming Transport Protocol over Raw Sockets (\texttt{streaprous\_socket})} \\
+        {\color{bkblue}\rule{\linewidth}{1.5pt}}
+        \vspace{1.0cm}
+
+        \begin{flushleft}
+            \textbf{Instructor:} Dr. Pham Dang Nguyen \\[0.6cm]
+            \textbf{Student Group Members:}
+        \end{flushleft}
+        
+        \begin{table}[H]
+            \centering
+            \small
+            \setlength{\tabcolsep}{16pt}
+            \begin{tabular}{c l c}
+                \toprule
+                \textbf{No.} & \textbf{Full Name} & \textbf{Student ID} \\
+                \midrule
+                1 & Nguyen Quoc Nam Khanh & 2452504 \\
+                2 & Luong Gia Khanh & 2452497 \\
+                3 & Doan Cam Giang & 2452285 \\
+                4 & Huynh Pham Hong Trang & 2453269 \\
+                5 & Nguyen Huu Thinh & 2453201 \\
+                6 & Pham Hoang Hai & 2450007 \\
+                7 & Vo Khanh Bang & 2452149 \\
+                \bottomrule
+            \end{tabular}
+        \end{table}
+
+        \vfill
+        {\small \textbf{HO CHI MINH CITY, NOVEMBER 2026}}
+    \end{center}
+\end{titlepage}
+
+% ==============================================================================
+% TABLE OF CONTENTS
+% ==============================================================================
+\newpage
+\pagenumbering{roman}
+\tableofcontents
+\newpage
+\pagenumbering{arabic}
+
+% ==============================================================================
+% SECTION 1: SCOPE AND SKELETON BASELINE
+% ==============================================================================
+\section{Scope and Baseline Architecture}
+
+This document details strictly the design and implementation of the user-space transport stack contained within the \texttt{streaprous\_socket} package. The instructor provided the initial skeleton defining raw packet dispatching, basic 3-way handshake scaffolding, and uncompleted placeholders marked with \texttt{\# TODO}. 
+
+Our team completed the transport protocol by implementing four integrated subsystems:
+\begin{enumerate}
+    \item \textbf{Protocol Constants (\texttt{constant.py}):} Standardized segment sizes, buffer limits, and timer boundaries per relevant RFCs.
+    \item \textbf{CUBIC Congestion Control Engine (\texttt{cubic.py}):} Full RFC 8312 implementation encompassing Slow Start, Cubic Congestion Avoidance, Fast Recovery, and Timeout mitigation.
+    \item \textbf{Thread-Safe Sliding Buffers (\texttt{flow\_buffer.py}):} \texttt{SendBufferManager}, \texttt{ReceiveBufferManager}, and \texttt{SenderFlowControl} with re-entrant synchronization, selective retransmission, and zero-window probing.
+    \item \textbf{Raw Socket Coordination Layer (\texttt{streaprous\_raw\_connection.py}):} Serialized handshakes, early data extraction, 32-bit sequence wrapping, and the main transmission/reception pipelines.
+\end{enumerate}
+
+% ==============================================================================
+% SECTION 2: PROTOCOL CONSTANTS
+% ==============================================================================
+\section{Protocol Constants and Tuning Choices (\texttt{constant.py})}
+
+To ensure seamless coordination across modules and eliminate magic numbers, all transport parameters are defined in \texttt{streaprous\_socket/constant.py}:
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l c X}
+\toprule
+\textbf{Constant Name} & \textbf{Value} & \textbf{Technical Justification} \\
+\midrule
+\texttt{MSS} & $1024$ Bytes & Selected instead of $1460$ B to eliminate any possibility of IP packet fragmentation across virtualized NAT and Host-Only adapters where MTUs frequently drop to $1400$--$1492$ bytes. \\
+\texttt{SND\_WIN\_SIZE} & $32$ Segments & Send buffer capacity ($32 \times 1024 = 32\text{ KB}$), matching the Bandwidth-Delay Product ($\text{BDP} \approx 28\text{ KB}$) of the test network. \\
+\texttt{RCV\_WIN\_SIZE} & $32$ Segments & Initial advertised receive window capacity ($32\text{ KB}$). \\
+\texttt{INIT\_CWND} & $10.0$ Segments & Google/RFC 6928 Initial Window ($IW10$). \\
+\texttt{CUBIC\_C} & $0.4$ & Scaling factor specified in RFC 8312 Section 5.1. \\
+\texttt{CUBIC\_BETA} & $0.7$ & Multiplicative decrease factor ($\beta = 0.7$). Retains $70\%$ of the window upon congestion. \\
+\texttt{INITIAL\_RTO} & $1.0$ s & Initial Retransmission Timeout per RFC 6298. \\
+\texttt{DUP\_ACK\_THRESHOLD} & $3$ ACKs & Fast Retransmit trigger threshold per RFC 5681. \\
+\texttt{WIN\_UPDATE\_INTERVAL} & $0.2$ s & Periodic persist probe interval to break Zero-Window Deadlock. \\
+\bottomrule
+\end{tabularx}
+\caption{Key protocol constants in \texttt{constant.py}.}
+\label{tab:constants}
+\end{table}
+
+% ==============================================================================
+% SECTION 3: CUBIC CONGESTION CONTROL ENGINE
+% ==============================================================================
+\section{CUBIC Congestion Control Engine (\texttt{cubic.py})}
+
+The baseline skeleton provided a stub class \texttt{CubicCongestionControl} with empty callbacks. We implemented an RFC 8312 compliant state machine maintaining $cwnd$ in packet segments.
+
+\subsection{Mathematical Formulation}
+In Congestion Avoidance, window expansion is driven by elapsed time $t$ since the last loss event:
+\begin{equation}
+    W_{cubic}(t) = C (t - K)^3 + W_{max}
+\end{equation}
+where $W_{max}$ is the window size at the previous drop, $C = 0.4$, and $K$ is the time required to grow the window back to $W_{max}$:
+\begin{equation}
+    K = \sqrt[3]{\frac{W_{max} \cdot (1 - \beta)}{C}}, \quad (\beta = 0.7)
+\end{equation}
+
+To coexist fairly with standard TCP Reno flows, CUBIC computes an estimated Reno-friendly target window $W_{est}(t)$:
+\begin{equation}
+    W_{est}(t) = W_{max} \cdot \beta + 3 \cdot \frac{1 - \beta}{1 + \beta} \cdot \frac{t}{RTT}
+\end{equation}
+The effective window during Congestion Avoidance is chosen as:
+\begin{equation}
+    cwnd = \max(W_{cubic}(t), W_{est}(t))
+\end{equation}
+
+\subsection{State Machine Transitions}
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    state/.style={rectangle, draw=bkblue, fill=bkblue!8, text width=3.4cm, text centered, minimum height=1.1cm, rounded corners=3pt, font=\small\bfseries},
+    trans/.style={-Stealth, thick, color=black!80, font=\footnotesize}
+]
+
+\node[state] (ss) {SLOW\_START\\{\scriptsize $cwnd \leftarrow cwnd + n\_new$}};
+\node[state, right=2.5cm of ss] (ca) {CUBIC (CA)\\{\scriptsize $W_{cubic}(t)$ growth}};
+\node[state, below=2.0cm of ca] (fr) {FAST\_RECOVERY\\{\scriptsize $\beta = 0.7$, $W_{max} = cwnd$}};
+
+\draw[trans] (ss) -- (ca) node[midway, above] {$cwnd \ge ssthresh$};
+\draw[trans] (ca) -- (fr) node[midway, right] {3 Dup ACKs};
+\draw[trans] (ss) -- (fr) node[midway, left] {3 Dup ACKs};
+\draw[trans] (fr) -- (ca) node[midway, left] {ACK $\ge$ recovery\_point};
+\draw[trans] (fr.west) to[bend left=25] node[midway, below] {RTO Timeout ($cwnd=1$)} (ss.south);
+\draw[trans] (ca.north) to[bend right=25] node[midway, above] {RTO Timeout ($cwnd=1$)} (ss.north);
+
+\end{tikzpicture}
+\caption{CUBIC State Machine implemented in \texttt{cubic.py}.}
+\label{fig:cubic_fsm}
+\end{figure}
+
+\begin{enumerate}
+    \item \textbf{Slow Start (\texttt{SLOW\_START}):} Initialized at $\texttt{INIT\_CWND} = 10.0$ segments and $ssthresh = 64$. Each incoming ACK increases $cwnd$ by $1$ segment per newly acknowledged packet:
+\begin{lstlisting}[language=Python]
+if self.state == CC_STATE_SLOW_START:
+    self.cwnd += n_new
+    if self.cwnd >= self.ssthresh:
+        self.state = CC_STATE_CUBIC
+        self.epoch_start = now
+        self.origin_point = self.cwnd
+        self._calculate_k()
+\end{lstlisting}
+    \item \textbf{Congestion Avoidance (\texttt{CUBIC}):} When $cwnd \ge ssthresh$, $cwnd$ follows the concave-convex curve of $W_{cubic}(t)$ compared with $W_{est}(t)$.
+    \item \textbf{Fast Recovery (\texttt{FAST\_RECOVERY}):} Triggered via \texttt{on\_loss(loss\_seq)} upon receiving 3 duplicate ACKs. The engine records $W_{max} = cwnd$, scales $ssthresh = \max(2.0, cwnd \times 0.7)$, sets $cwnd = ssthresh$, and locks \texttt{recovery\_point = loss\_seq}. Duplicate ACKs arriving during recovery do not re-reduce $cwnd$. When a cumulative ACK reaches or exceeds \texttt{recovery\_point}, CUBIC exits recovery back to \texttt{CUBIC}.
+    \item \textbf{Timeout Mitigation (\texttt{on\_timeout}):} If an RTO timer expires, CUBIC sets $ssthresh = \max(2.0, cwnd \times 0.7)$, collapses $cwnd = 1.0$, resets the epoch timer, and reverts to Slow Start.
+\end{enumerate}
+
+% ==============================================================================
+% SECTION 4: THREAD-SAFE SLIDING BUFFERS
+% ==============================================================================
+\section{Thread-Safe Sliding Window Buffers (\texttt{flow\_buffer.py})}
+
+The baseline \texttt{flow\_buffer.py} contained bare dictionaries without synchronization or retransmission handling. We implemented thread-safe, byte-oriented buffer managers.
+
+\subsection{Concurrency and Re-entrant Locking}
+In our architecture, \texttt{run\_conn\_send()} runs on the main application thread while the raw packet dispatcher runs on a background worker thread calling \texttt{on\_ack\_received()}. Concurrent mutations to \texttt{send\_buffer}, \texttt{\_pending}, and \texttt{InFlight} previously caused intermittent race conditions. 
+
+We resolved this by equipping \texttt{SendBufferManager} with a re-entrant lock:
+\begin{lstlisting}[language=Python]
+self.lock = threading.RLock()
+\end{lstlisting}
+All public methods (\texttt{push\_data}, \texttt{can\_send}, \texttt{mark\_packet\_sent}, \texttt{on\_ack\_received}, \texttt{get\_timed\_out\_packets}) acquire \texttt{self.lock} before reading or modifying shared buffer structures.
+
+\subsection{SendBufferManager Implementation}
+\begin{itemize}
+    \item \textbf{Segment Slicing (\texttt{push\_data}):} Ingests arbitrary byte payloads, chunks them into segments of size $\le \texttt{MSS}$ ($1024$ bytes), queues them in \texttt{\_pending}, and records segment metadata in \texttt{send\_buffer[seq]}.
+    \item \textbf{Transmission Gate (\texttt{can\_send}):} Evaluates whether the next pending segment is permissible under both the receiver's advertised window and the congestion window:
+\begin{lstlisting}[language=Python]
+def can_send(self, cwnd):
+    with self.lock:
+        if not self._pending:
+            return False
+        seq = self._pending[0]
+        size = len(self.send_buffer[seq]["payload"])
+        return (self.InFlight + size <= self.rwnd 
+                and self.InFlight + size <= cwnd)
+\end{lstlisting}
+    Both \texttt{self.rwnd} and \texttt{cwnd} operate in \textbf{bytes}, maintaining separation of concerns between flow control and CUBIC.
+    \item \textbf{Packet Transmission Accounting (\texttt{mark\_packet\_sent}):} Pops the segment from \texttt{\_pending}, records \texttt{sent\_time = now}, arms its retransmission deadline ($\texttt{now} + \texttt{rto}$), and increments \texttt{InFlight} by the segment byte length.
+    \item \textbf{ACK Processing (\texttt{on\_ack\_received}):}
+    \begin{itemize}
+        \item \emph{Duplicate ACKs:} When an incoming ACK equals \texttt{snd\_base}, the manager checks \texttt{has\_inflight} to ensure pending segments exist. On the 3rd duplicate ACK, it returns \texttt{(False, ack\_seq)}, signaling the caller to execute an immediate Fast Retransmit.
+        \item \emph{Cumulative ACKs:} When $\texttt{ack\_seq} > \texttt{snd\_base}$, it frees all acknowledged entries up to \texttt{ack\_seq}, decrements \texttt{InFlight} by the acknowledged bytes, updates $\texttt{snd\_base} = \texttt{ack\_seq}$, and resets $\texttt{dup\_ack\_count} = 0$.
+    \end{itemize}
+    \item \textbf{Timeout Collection (\texttt{get\_timed\_out\_packets}):} Inspects segment timers and returns all expired segments for retransmission without perturbing the pending queue.
+\end{itemize}
+
+\subsection{ReceiveBufferManager Implementation}
+\begin{itemize}
+    \item \textbf{Segment Reassembly (\texttt{on\_packet\_arrived}):} Unwraps circular 32-bit sequence numbers. Incoming byte segments are stored by absolute byte index in \texttt{rcv\_buffer}. Contiguous bytes starting from \texttt{rcv\_nxt} are assembled, advancing the cumulative ACK.
+    \item \textbf{Dynamic Window Advertisement:} Advertises available buffer capacity:
+    \begin{equation}
+        rwnd = \max\left(0, \text{capacity} - (\text{rcv\_nxt} - \text{read\_seq})\right)
+    \end{equation}
+    When the application thread drains data via \texttt{read\_stream()}, \texttt{read\_seq} advances, opening the window and generating an immediate window-update ACK.
+\end{itemize}
+
+\subsection{Zero-Window Probing (\texttt{SenderFlowControl})}
+To prevent Zero-Window Deadlock when the receiver advertises $rwnd = 0$, \texttt{SenderFlowControl} tracks window updates via a condition variable. If $rwnd = 0$ persists for $\ge \texttt{WIN\_UPDATE\_INTERVAL} = 0.2\text{s}$, the sender transmits a 1-byte probe segment (\texttt{seq = snd\_base - 1}) to elicit an updated ACK from the receiver.
+
+% ==============================================================================
+% SECTION 5: CONNECTION COORDINATION
+% ==============================================================================
+\section{Raw Socket Coordination Layer (\texttt{streaprous\_raw\_connection.py})}
+
+The baseline file provided basic IP/TCP header checksum calculations and an unfinished handshake loop. We built the complete transport lifecycle and pipelining logic.
+
+\subsection{Serialized Handshake and Early Data Handling}
+In \texttt{accept()}, connections are serialized to prevent concurrent handshake race conditions. During testing with standard HTTP clients, we observed that clients immediately attach HTTP request headers to the final ACK of the three-way handshake. Dropping this payload resulted in broken connections. We solved this with \texttt{\_buffer\_final\_ack\_data()}:
+\begin{lstlisting}[language=Python]
+def _buffer_final_ack_data(s, session, tcp_packet):
+    header_len = (tcp_packet[12] >> 4) * 4
+    payload = tcp_packet[header_len:]
+    fin = bool(tcp_packet[13] & 0x01)
+    if payload or fin:
+        seq = struct.unpack('!L', tcp_packet[4:8])[0]
+        _receive_segment(session, seq, payload, fin=fin)
+        _send_receive_ack(s, session)
+\end{lstlisting}
+
+\subsection{Sequence Number Wrapping Arithmetic}
+Raw TCP headers require wire sequence numbers to wrap at $2^{32}$. We enforce modular safety across all packet generation and acknowledgment parsing:
+\begin{equation}
+    seq_{wire} = seq \pmod{2^{32}}
+\end{equation}
+In \texttt{\_process\_sender\_ack()}, circular wire acknowledgments are unwrapped back to absolute byte offsets:
+\begin{equation}
+    \Delta_{ack} = \left( (ack_{wire} - base + 2^{31}) \pmod{2^{32}} \right) - 2^{31}
+\end{equation}
+
+\subsection{Transmission Pipeline (\texttt{run\_conn\_send})}
+The transmission loop in \texttt{run\_conn\_send()} integrates CUBIC and Flow Control:
+\begin{enumerate}
+    \item \textbf{Unit Conversion:} Retrieves $cwnd$ (packets) from CUBIC and multiplies by \texttt{MSS} to produce \texttt{cwnd\_bytes = session.cubic.get\_cwnd() * MSS}.
+    \item \textbf{Gated Sending:} While \texttt{session.send\_mgr.can\_send(cwnd\_bytes)} and \texttt{session.flow\_sender.allowance()} permit, packets are transmitted via \texttt{send\_tcp\_data\_segment()} and recorded via \texttt{mark\_packet\_sent()}.
+    \item \textbf{ACK Dispatch:} Dequeues incoming packets from \texttt{packet\_queue}. ACK flags are passed to \texttt{\_process\_sender\_ack()}, which updates the sliding window and feeds ACK events into CUBIC.
+    \item \textbf{Loss \& Timeout Recovery:} If 3 duplicate ACKs occur, the lost packet is retransmitted immediately. If segments in \texttt{get\_timed\_out\_packets()} expire, CUBIC invokes \texttt{on\_timeout()} and segments are retransmitted.
+\end{enumerate}
+
+% ==============================================================================
+% SECTION 6: VERIFICATION AND TEST RESULTS
+% ==============================================================================
+\section{Verification and Contract Test Results (\texttt{test\_case.py})}
+
+\subsection{Linux Kernel RST Suppression}
+Because our transport stack executes in user space, the host Linux kernel automatically emits TCP RST packets upon receiving packets on raw ports. To prevent kernel interference during execution, we configured an \texttt{iptables} drop rule:
+\begin{lstlisting}[language=bash]
+sudo iptables -A OUTPUT -p tcp --tcp-flags RST RST -j DROP
+\end{lstlisting}
+
+\subsection{Automated Unit Test Results}
+The test suite in \texttt{test\_case.py} verifies 35 contract conditions across CUBIC and the Sending Gate:
+\begin{itemize}
+    \item \textbf{Slow Start \& Congestion Avoidance:} Verified that $cwnd$ initializes at $10$, scales additively by $1$ per ACK, and transitions to $W_{cubic}(t)$ upon reaching $ssthresh$.
+    \item \textbf{Fast Recovery Contract:} Confirmed that packet loss scales $cwnd$ down by $\beta = 0.7$, locks the recovery point, and ignores duplicate ACKs until unacknowledged data clears.
+    \item \textbf{Timeout Handling:} Verified that RTO expiration collapses $cwnd$ to $1.0$ segment.
+    \item \textbf{Sending Gate Invariant:} Validated that segment transmission strictly adheres to $\min(rwnd, cwnd)$.
+\end{itemize}
+
+\begin{tcolorbox}[colback=green!5,colframe=green!60!black,title=\textbf{Test Suite Execution Result}]
+\small\ttfamily
+Ran 35 tests in 0.001s \\
+OK (35/35 tests passing, 0 failures, 0 errors)
+\end{tcolorbox}
+
+\end{document}
