@@ -164,7 +164,7 @@ class Response():
             elif sub_type == 'html':
                 base_dir = BASE_DIR+"www/"
             else:
-                handle_text_other(sub_type)
+                base_dir = BASE_DIR+"static/"
         elif main_type == 'image':
             base_dir = BASE_DIR+"static/"
             self.headers['Content-Type']='image/{}'.format(sub_type)
@@ -183,6 +183,9 @@ class Response():
         #        video/mpeg
         #        ...
         #
+        elif main_type == 'video':
+            base_dir = BASE_DIR+"static/"
+            self.headers['Content-Type']='video/{}'.format(sub_type)
         else:
             raise ValueError("Invalid MEME type: main_type={} sub_type={}".format(main_type,sub_type))
 
@@ -198,8 +201,14 @@ class Response():
 
         :rtype tuple: (int, bytes) representing content length and content data.
         """
+        rel_path = path.lstrip('/')
+        for prefix in ('static/', 'www/', 'apps/'):
+            base_norm = base_dir.replace('\\', '/').rstrip('/')
+            if base_norm.endswith(prefix.rstrip('/')) and rel_path.startswith(prefix):
+                rel_path = rel_path[len(prefix):]
+                break
 
-        filepath = os.path.join(base_dir, path.lstrip('/'))
+        filepath = os.path.join(base_dir, rel_path)
 
         print("[Response] Serving the object at location {}".format(filepath))
             #
@@ -277,7 +286,21 @@ class Response():
 
         :rtype bytes: complete HTTP response using prepared headers and content.
         """
+        if not request or not request.path:
+            return self.build_notfound()
+
         print("[Response] Start build response with req {}".format(request))
+        if envelop_content is not None:
+            import json
+            if isinstance(envelop_content, bytes):
+                content = envelop_content
+            elif isinstance(envelop_content, str):
+                content = envelop_content.encode("utf-8")
+            else:
+                content = json.dumps(envelop_content).encode("utf-8")
+            self.headers["Content-Type"] = "application/json"
+            self._content = content
+            return self.build_response_header(request) + content
 
         path = request.path
 
@@ -298,6 +321,14 @@ class Response():
         #
         # TODO: add support objects
         #
+        elif mime_type.startswith('image/'):
+            base_dir = self.prepare_content_type(mime_type=mime_type)
+        elif mime_type.startswith('video/'):
+            base_dir = self.prepare_content_type(mime_type=mime_type)
+        elif mime_type.startswith('text/'):
+            base_dir = self.prepare_content_type(mime_type=mime_type)
+        elif mime_type.startswith('application/'):
+            base_dir = self.prepare_content_type(mime_type=mime_type)
         else:
             return self.build_notfound()
 

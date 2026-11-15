@@ -1,17 +1,14 @@
-"""Per-connection send buffer and retransmission bookkeeping."""
-
 import time
 import threading
-from . import constants
+
+try:
+    from . import constant as constants
+except ImportError:
+    import constant as constants
+
 
 class SendBufferManager:
-    """Manage queued and unacknowledged TCP data for one connection.
-
-    Sequence numbers, rwnd, cwnd, and InFlight are measured in bytes.
-    N limits the number of segments stored in send_buffer.
-
-    ACK processing uses cumulative ACKs. SACK is not implemented.
-    """
+    """Manages send buffer, in-flight accounting, and retransmissions."""
 
     def __init__(
         self,
@@ -21,52 +18,39 @@ class SendBufferManager:
         rwnd=None,
         rto=constants.INITIAL_RTO,
         duplicate_ack_threshold=constants.DUP_ACK_THRESHOLD,
+        win_size=None,
     ):
+        if win_size is not None:
+            max_segments = win_size
         if rwnd is None:
             rwnd = constants.RCV_WIN_SIZE * mss
-        if initial_seq < 0:
-            raise ValueError("initial_seq must be non-negative")
-        if mss <= 0:
-            raise ValueError("mss must be positive")
-        if max_segments <= 0:
-            raise ValueError("max_segments must be positive")
-        if rwnd < 0:
-            raise ValueError("rwnd must be non-negative")
-        if rto <= 0:
-            raise ValueError("rto must be positive")
-        if duplicate_ack_threshold <= 0:
-            raise ValueError("duplicate_ack_threshold must be positive")
+
+        if initial_seq < 0 or rwnd < 0:
+            raise ValueError("initial_seq and rwnd must be non-negative")
+        if mss <= 0 or max_segments <= 0 or rto <= 0 or duplicate_ack_threshold <= 0:
+            raise ValueError("Buffer parameters must be positive")
 
         self.snd_base = initial_seq
         self.next_seq = initial_seq
         self.highest_sent = initial_seq
 
         self.MSS = mss
+        self.mss = mss
         self.N = max_segments
         self.rwnd = rwnd
         self.rto = rto
         self.duplicate_ack_threshold = duplicate_ack_threshold
+        self.dup_ack_count = 0
 
-        # Key is the first byte sequence number of each segment.
         self.send_buffer = {}
         self.timers = {}
-
-        # Sequence numbers queued but not yet transmitted.
         self._pending = []
-
-        # Bytes sent but not yet cumulatively acknowledged.
         self.InFlight = 0
-
-        # Duplicate ACK count per missing sequence number.
         self.out_of_order_tracker = {}
 
     def push_data(self, payload):
-        """Queue up to N segments and return the number of bytes accepted.
-
-        If the buffer has insufficient room, the caller can enqueue the
-        remaining bytes later.
-        """
-        if not isinstance(payload, bytes):
+        """Enqueue payload bytes into segments of size MSS."""
+        if not isinstance(payload, (bytes, bytearray)):
             raise TypeError("payload must be bytes")
 
         free_slots = self.N - len(self.send_buffer)
@@ -77,35 +61,35 @@ class SendBufferManager:
         offset = 0
 
         while offset < len(payload) and free_slots > 0:
-            chunk = payload[offset:offset + self.MSS]
+            chunk = bytes(payload[offset:offset + self.MSS])
             seq = self.next_seq
 
             self.send_buffer[seq] = {
                 "payload": chunk,
+                "length": len(chunk),
                 "is_acked": False,
                 "sent_time": None,
                 "retries": 0,
             }
             self._pending.append(seq)
 
-            self.next_seq += len(chunk)
-            accepted += len(chunk)
-            offset += len(chunk)
+            chunk_len = len(chunk)
+            self.next_seq += chunk_len
+            accepted += chunk_len
+            offset += chunk_len
             free_slots -= 1
 
         return accepted
 
     def has_unacked_data(self):
-        """Return True if any data remains unacknowledged."""
         return bool(self.send_buffer)
 
     @property
     def seq_to_send(self):
-        """Return the sequence number of the next pending segment."""
         return self._pending[0] if self._pending else self.highest_sent
 
     def can_send(self, cwnd):
-        """Return whether the next queued segment fits rwnd and cwnd."""
+        """Check if sending next segment is allowed by rwnd and cwnd."""
         if cwnd < 0:
             raise ValueError("cwnd must be non-negative")
         if not self._pending:
@@ -114,104 +98,75 @@ class SendBufferManager:
         seq = self._pending[0]
         size = len(self.send_buffer[seq]["payload"])
 
-        return (
-            self.InFlight + size <= self.rwnd
-            and self.InFlight + size <= cwnd
-        )
+        cwnd_bytes = cwnd
+        rwnd_bytes = self.rwnd
 
-    def get_next_packet_to_send(self, now=None): #Note
-        """Return the next queued segment without marking it as sent.
+        return (self.InFlight + size <= rwnd_bytes and
+                self.InFlight + size <= cwnd_bytes)
 
-        Call can_send(cwnd) first.
-        Returns (seq, payload), or None if no segment is pending.
-        """
+    def get_next_packet_to_send(self, now=None):
         if not self._pending:
             return None
-
         seq = self._pending[0]
-        entry = self.send_buffer[seq]
+        return seq, self.send_buffer[seq]["payload"]
 
-        return seq, entry["payload"]
+    def mark_packet_sent(self, seq, now=None):
+        """Mark segment sent and update timers and in-flight bytes."""
+        current_time = time.monotonic() if now is None else now
 
-    def mark_packet_sent(self, seq, now=None): #Note
-        """Mark a queued segment as sent after sendto() succeeds."""
-        if not self._pending or self._pending[0] != seq:
+        if self._pending and self._pending[0] == seq:
+            self._pending.pop(0)
+        elif seq not in self.send_buffer or self.send_buffer[seq].get("sent_time") is not None:
             return False
 
         entry = self.send_buffer.get(seq)
         if entry is None:
             return False
 
-        current_time = time.monotonic() if now is None else now
-
-        # Remove the segment from the pending queue.
-        self._pending.pop(0)
-
-        # Record the successful send attempt.
         entry["sent_time"] = current_time
-        entry["retries"] += 1
+        entry["retries"] = entry.get("retries", 0) + 1
         self.timers[seq] = current_time + self.rto
-
-        # Update the number of unacknowledged bytes.
         self.InFlight += len(entry["payload"])
-
-        # Track the highest sequence number sent.
-        self.highest_sent = max(
-            self.highest_sent,
-            seq + len(entry["payload"]),
-        )
-
+        self.highest_sent = max(self.highest_sent, seq + len(entry["payload"]))
         return True
 
     def on_ack_received(self, ack_seq, rcv_rwnd):
-        """Process a cumulative ACK.
-
-        Returns (is_new_ack, loss_seq). loss_seq is set when the same ACK has
-        been received duplicate_ack_threshold times, indicating a likely hole.
-        """
+        """Process cumulative ACK; return (is_new_ack, loss_seq)."""
         if rcv_rwnd < 0:
             raise ValueError("rcv_rwnd must be non-negative")
 
-        # Ignore stale ACKs and ACKs for data that has not been sent.
         if ack_seq < self.snd_base or ack_seq > self.highest_sent:
             return False, None
 
-        window_changed = (rcv_rwnd != self.rwnd) #Note
+        window_changed = (rcv_rwnd != self.rwnd)
+        self.rwnd = rcv_rwnd
 
-        self.rwnd = rcv_rwnd #Note
-
-        # Duplicate ACK: the receiver still needs the byte at snd_base.
         if ack_seq == self.snd_base:
-            if window_changed: #Note
-                return False, None #Note
-            later_segment_in_flight = any(
-                seq > ack_seq and entry["sent_time"] is not None
-                for seq, entry in self.send_buffer.items()
-            )
-            if not later_segment_in_flight:
+            if window_changed:
+                return False, None
+            has_inflight = any(s > ack_seq and e["sent_time"] is not None for s, e in self.send_buffer.items())
+            if not has_inflight:
                 return False, None
 
             count = self.out_of_order_tracker.get(ack_seq, 0) + 1
             self.out_of_order_tracker[ack_seq] = count
+            self.dup_ack_count = count
 
             if count == self.duplicate_ack_threshold:
                 return False, ack_seq
             return False, None
 
-        acknowledged_bytes = ack_seq - self.snd_base
-        new_buffer = {}
-        new_timers = {}
-        new_pending = []
+        acked_bytes = ack_seq - self.snd_base
+        self.dup_ack_count = 0
+        new_buf, new_timers, new_pending = {}, {}, []
 
         for seq, entry in sorted(self.send_buffer.items()):
             payload = entry["payload"]
             end_seq = seq + len(payload)
 
-            # The cumulative ACK covers this entire segment.
             if end_seq <= ack_seq:
                 continue
 
-            # ACK ends partway through this segment; retain its unacked suffix.
             if seq < ack_seq < end_seq:
                 trim = ack_seq - seq
                 remaining = payload[trim:]
@@ -219,8 +174,8 @@ class SendBufferManager:
 
                 updated = dict(entry)
                 updated["payload"] = remaining
-                updated["is_acked"] = False
-                new_buffer[new_seq] = updated
+                updated["length"] = len(remaining)
+                new_buf[new_seq] = updated
 
                 if seq in self.timers:
                     new_timers[new_seq] = self.timers[seq]
@@ -228,147 +183,128 @@ class SendBufferManager:
                     new_pending.append(new_seq)
                 continue
 
-            new_buffer[seq] = entry
+            new_buf[seq] = entry
             if seq in self.timers:
                 new_timers[seq] = self.timers[seq]
             if seq in self._pending:
                 new_pending.append(seq)
 
-        self.send_buffer = new_buffer
+        self.send_buffer = new_buf
         self.timers = new_timers
         self._pending = new_pending
-        self.InFlight = max(0, self.InFlight - acknowledged_bytes)
+        self.InFlight = max(0, self.InFlight - acked_bytes)
         self.snd_base = ack_seq
 
-        # Remove duplicate-ACK counts for holes that are now behind snd_base.
         self.out_of_order_tracker = {
-            seq: count
-            for seq, count in self.out_of_order_tracker.items()
-            if seq >= self.snd_base
+            s: c for s, c in self.out_of_order_tracker.items() if s >= self.snd_base
         }
 
         return True, None
 
-    def get_retransmission(self, seq, now=None): #Note
-        """Return an unacknowledged segment for retransmission.
-
-        Do not update its timer or retry count yet.
-        """
+    def get_retransmission(self, seq, now=None):
         entry = self.send_buffer.get(seq)
-
-        if entry is None:
+        if entry is None or entry["sent_time"] is None:
             return None
-
-        # Only retransmit segments that have already been sent.
-        if entry["sent_time"] is None:
-            return None
-
         return seq, entry["payload"]
 
-    def mark_retransmission_sent(self, seq, now=None): #Note
-        """Update retransmission state after sendto() succeeds."""
+    def mark_retransmission_sent(self, seq, now=None):
         entry = self.send_buffer.get(seq)
-
-        if entry is None:
-            return False
-
-        # The segment must have been sent at least once.
-        if entry["sent_time"] is None:
+        if entry is None or entry["sent_time"] is None:
             return False
 
         current_time = time.monotonic() if now is None else now
-
-        # Record the successful retransmission attempt.
         entry["sent_time"] = current_time
-        entry["retries"] += 1
-
-        # Restart the retransmission timer.
+        entry["retries"] = entry.get("retries", 0) + 1
         self.timers[seq] = current_time + self.rto
-
         return True
 
     def check_timeouts(self, now=None):
-        """Return sequence numbers whose retransmission timers have expired."""
         current_time = time.monotonic() if now is None else now
-        return [
-            seq
-            for seq, deadline in self.timers.items()
-            if deadline <= current_time
-        ]
+        return [seq for seq, deadline in self.timers.items() if deadline <= current_time]
 
-    def get_timed_out_packets(self, now=None): #Note
-        """Return timed-out packets without updating their send state."""
+    def get_timed_out_packets(self, now=None):
         current_time = time.monotonic() if now is None else now
-
         timed_out = self.check_timeouts(current_time)
-        packets = []
+        return [(s, self.send_buffer[s]["payload"]) for s in timed_out if s in self.send_buffer]
 
-        for seq in timed_out:
-            packet = self.get_retransmission(seq)
-
-            if packet is not None:
-                packets.append(packet)
-
-        return packets
-
-
+    def get_inflight(self):
+        return self.InFlight
 
 
 class ReceiveBufferManager:
+    """Manages receive window, cumulative ACK, and out-of-order reassembly."""
 
-    def __init__(self, capacity: int, initial_seq: int):
-        if type(capacity) is not int or not 0 < capacity < 2**31:
-            raise ValueError("capacity must be an integer in 1..2**31-1")
-        if type(initial_seq) is not int or not 0 <= initial_seq < 2**32:
-            raise ValueError("initial_seq must be a 32-bit unsigned integer")
+    def __init__(
+        self,
+        arg1=0,
+        arg2=None,
+        *,
+        initial_seq=None,
+        capacity=None,
+        win_size=None,
+        mss=constants.MSS,
+    ):
+        if initial_seq is not None:
+            init_s = initial_seq
+            cap = capacity if capacity is not None else (win_size * mss if win_size else constants.RCV_WIN_SIZE * mss)
+        elif arg2 is not None:
+            cap = arg1
+            init_s = arg2
+        else:
+            init_s = arg1
+            cap = capacity if capacity is not None else (win_size * mss if win_size else constants.RCV_WIN_SIZE * mss)
+
+        if (type(cap) is not int or not 0 < cap < 2**31
+                or type(init_s) is not int or not 0 <= init_s < 2**32
+                or mss <= 0):
+            raise ValueError("Invalid buffer capacity or initial_seq")
 
         self.lock = threading.RLock()
-
         self.recv_lock = threading.Lock()
-
-        self.capacity = capacity
-
-
-        self.read_seq = initial_seq
-        self.rcv_nxt = initial_seq
-
-
+        self.capacity = cap
+        self.mss = mss
+        self.read_seq = init_s
+        self.rcv_nxt = init_s
         self.rcv_buffer = {}
-
         self.fin_seq = None
         self.fin_received = False
 
-    def get_rwnd(self) -> int:
-        """Số byte thực tế còn trống trong buffer."""
-        with self.lock:
-            return self.capacity - len(self.rcv_buffer)
+    @property
+    def rcv_base(self):
+        return self.read_seq
 
-    def get_advertised_rwnd(self) -> int:
-        """Độ dài dải sequence Sender còn được gửi, ghi vào TCP window."""
+    def get_rwnd(self):
+        with self.lock:
+            return max(0, self.capacity - len(self.rcv_buffer))
+
+    def get_advertised_rwnd(self):
         with self.lock:
             if self.fin_received:
                 return 0
             right_edge = self.read_seq + self.capacity
             window = max(0, right_edge - self.rcv_nxt)
-            return min(window, 65535)  
+            return min(window, 65535)
 
-    def get_ack(self) -> int:
-        """Cumulative ACK: byte đầu tiên còn thiếu, dưới dạng TCP 32 bit."""
+    def get_ack(self):
         with self.lock:
             return self.rcv_nxt % (2**32)
 
+    def get_ack_window(self):
+        """Return a consistent wire ACK/window snapshot."""
+        with self.lock:
+            return self.get_ack(), self.get_advertised_rwnd()
+
+    def get_next_ack(self):
+        return self.get_ack()
+
     def _unwrap(self, seq):
-        """Đổi sequence TCP quay vòng về vị trí byte gần rcv_nxt nhất."""
-        sequence_space = 2**32
-        distance = (seq - self.rcv_nxt) % sequence_space
-
-        if distance >= sequence_space // 2:
-            distance -= sequence_space
-
-        return self.rcv_nxt + distance
+        seq_space = 2**32
+        diff = (seq - self.rcv_nxt) % seq_space
+        if diff >= seq_space // 2:
+            diff -= seq_space
+        return self.rcv_nxt + diff
 
     def discard(self):
-        """Giải phóng dữ liệu khi connection bị xóa."""
         with self.lock:
             self.rcv_buffer.clear()
             self.read_seq = self.rcv_nxt
@@ -383,10 +319,9 @@ class ReceiveBufferManager:
 
         if not self.fin_received and self.rcv_nxt == self.fin_seq:
             self.fin_received = True
-            self.rcv_nxt += 1  # FIN chiếm một sequence, không phải byte dữ liệu.
+            self.rcv_nxt += 1
 
-    def on_fin_arrived(self, seq: int):
-        """Ghi nhớ FIN hợp lệ; chờ đủ dữ liệu trước FIN rồi mới báo EOF."""
+    def on_fin_arrived(self, seq):
         if type(seq) is not int or seq < 0:
             raise ValueError("FIN seq must be a non-negative integer")
         with self.lock:
@@ -398,20 +333,17 @@ class ReceiveBufferManager:
                 return
 
             self.fin_seq = seq
-            self.rcv_buffer = {
-                pos: value for pos, value in self.rcv_buffer.items() if pos < seq
-            }
+            self.rcv_buffer = {p: v for p, v in self.rcv_buffer.items() if p < seq}
             self._advance_ack()
 
-    def on_packet_arrived(self, seq: int, payload: bytes) -> tuple[str, int]:
-        """Nhận phần payload trong cửa sổ, bỏ byte trùng và cập nhật ACK."""
+    def on_packet_arrived(self, seq, payload):
         with self.lock:
             if type(seq) is not int or seq < 0:
                 raise ValueError("seq must be a non-negative integer")
-            if type(payload) is not bytes:
+            if not isinstance(payload, (bytes, bytearray)):
                 raise TypeError("payload must be bytes")
-            seq = self._unwrap(seq)
 
+            seq = self._unwrap(seq)
             if self.fin_received or not payload:
                 return "DUPLICATE", self.get_rwnd()
 
@@ -419,7 +351,7 @@ class ReceiveBufferManager:
             window_end = min(self.read_seq + self.capacity, self.rcv_nxt + 65535)
             packet_end = seq + len(payload)
 
-            if packet_end <= window_start:  
+            if packet_end <= window_start:
                 return "DUPLICATE", self.get_rwnd()
             if seq >= window_end:
                 return "OUT_OF_WINDOW", self.get_rwnd()
@@ -443,23 +375,21 @@ class ReceiveBufferManager:
             self._advance_ack()
             return "ACCEPT", self.get_rwnd()
 
-    def read_stream(self) -> bytes:
-        """Trả các byte liên tục chưa đọc; bỏ chúng khỏi buffer để mở cửa sổ."""
+    def read_stream(self):
         with self.lock:
             data = bytearray()
-            data_end = self.rcv_nxt
-            if self.fin_received:
-                data_end = self.fin_seq  
-            while self.read_seq < data_end:
-                value = self.rcv_buffer.pop(self.read_seq)
-                data.append(value)
+            data_end = self.fin_seq if (self.fin_received and self.fin_seq is not None) else self.rcv_nxt
+            while self.read_seq < data_end and self.read_seq in self.rcv_buffer:
+                data.append(self.rcv_buffer.pop(self.read_seq))
                 self.read_seq += 1
             return bytes(data)
 
 
 class SenderFlowControl:
+    """Thread-safe flow control window state manager."""
+
     def __init__(self, ack_seq, rwnd):
-        if not 0<= rwnd <= 65535: #2^16-1
+        if not 0 <= rwnd <= 65535:
             raise ValueError("rwnd must be between 0 and 65535 bytes")
         self._window_ack = ack_seq
         self._rwnd = rwnd
@@ -473,22 +403,16 @@ class SenderFlowControl:
             return self._rwnd
 
     def update_window(self, ack_seq, rwnd, snd_base, next_seq):
-        if not 0<= rwnd <=65535:
-            return False
-        if snd_base is None or next_seq is None:
+        if not 0 <= rwnd <= 65535 or snd_base is None or next_seq is None:
             return False
 
         with self._changed:
-            if self._closed:
-                return False
-            if not snd_base <= ack_seq <= next_seq:
-                return False
-            if ack_seq < self._window_ack:
+            if self._closed or not (snd_base <= ack_seq <= next_seq) or ack_seq < self._window_ack:
                 return False
 
             self._window_ack = ack_seq
             self._rwnd = rwnd
-            self._version +=1
+            self._version += 1
             self._changed.notify_all()
             return True
 
@@ -499,15 +423,14 @@ class SenderFlowControl:
         with self._changed:
             if self._closed:
                 raise ConnectionError("connection is closed")
-            right_edge = self._window_ack + self._rwnd
-            available = max(0, right_edge - next_seq)
+            available = max(0, self._window_ack + self._rwnd - next_seq)
             return min(requested, available), self._version
 
     def wait_for_update(self, version, timeout=None):
         with self._changed:
             changed = self._changed.wait_for(
                 lambda: self._closed or self._version != version,
-                timeout = timeout
+                timeout=timeout,
             )
             if self._closed:
                 raise ConnectionError("connection is closed")
@@ -516,5 +439,5 @@ class SenderFlowControl:
     def close(self):
         with self._changed:
             self._closed = True
-            self._version +=1
+            self._version += 1
             self._changed.notify_all()
