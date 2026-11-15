@@ -41,6 +41,9 @@ PROXY_PASS = {
     "app2.local": ('192.168.56.103', 9002),
 }
 
+_rr_indices = {}
+_rr_lock = threading.Lock()
+
 
 def forward_request(host, port, request):
     """
@@ -105,11 +108,15 @@ def resolve_routing_policy(hostname, routes):
             # Use a dummy host to raise an invalid connection
             proxy_host = '127.0.0.1'
             proxy_port = '9000'
-        elif len(value) == 1:
-            proxy_host, proxy_port = proxy_map[0].split(":", 2)
-        #elif: # apply the policy handling 
-        #   proxy_map
-        #   policy
+        elif len(proxy_map) == 1:
+            proxy_host, proxy_port = proxy_map[0].split(":", 1)
+        elif policy.startswith('round'):
+            # Selecting and advancing a host's index must be one operation.
+            with _rr_lock:
+                index = _rr_indices.get(hostname, 0) % len(proxy_map)
+                target = proxy_map[index]
+                _rr_indices[hostname] = (index + 1) % len(proxy_map)
+            proxy_host, proxy_port = target.split(":", 1)
         else:
             # Out-of-handle mapped host
             proxy_host = '127.0.0.1'
@@ -141,10 +148,20 @@ def handle_client(ip, port, conn, addr, routes):
 
     request = conn.recv(1024).decode()
 
-    # Extract hostname
-    for line in request.splitlines():
+    # Only HTTP headers may supply the routing hostname.
+    hostname = ""
+    for line in request.split('\r\n\r\n', 1)[0].splitlines():
         if line.lower().startswith('host:'):
             hostname = line.split(':', 1)[1].strip()
+            break
+
+    if not hostname:
+        conn.sendall(
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        conn.close()
+        return
 
     print("[Proxy] {} at Host: {}".format(addr, hostname))
 
@@ -201,7 +218,7 @@ def run_proxy(ip, port, routes):
             #
             client_thread = threading.Thread(
                 target=handle_client,
-                args=(conn, addr, routes),
+                args=(ip, port, conn, addr, routes),
                 daemon=True
             )
             client_thread.start()
