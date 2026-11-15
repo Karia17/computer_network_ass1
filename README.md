@@ -1,5 +1,11 @@
 # StreapRous - Stream-based Webapp Routing for Course CO3093/CO3094
 
+## Phiên bản Băng
+
+Nhánh này nhập code từ `main` của `Mazy486/Network-ass1-vibe`, commit
+`34eed176b891843a35764dd82465ddea8fd87a47`.
+Xem [Tổng quan code, kết quả kiểm thử và lưu ý tích hợp](TONG_QUAN.md).
+
 Webapp Routing Framework with streaming-based socket HTTP server for HCMC University of Technology Course CO3093/CO3094.
 
 ## Run http server backend - must be sudo Linux due to the socket raw capture

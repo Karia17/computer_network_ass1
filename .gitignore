@@ -1,0 +1,8 @@
+# Tests and reports stay local.
+/test_case.py
+/test/
+/tests/
+/test_*.py
+__pycache__/
+*.py[cod]
+/.venv/
