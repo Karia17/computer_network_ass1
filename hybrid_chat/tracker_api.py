@@ -78,13 +78,18 @@ def login(headers, body):
         token = secrets.token_urlsafe(24)
         with session_lock:
             sessions[token] = username
-        # HttpAdapter consumes _set_cookie as an HTTP header (not JSON data).
-        return {
-            "status": "logged_in",
-            "username": username,
-            "session_id": token,
-            "_set_cookie": "session_id={}; Path=/; HttpOnly; SameSite=Lax".format(token),
-        }
+        # HttpAdapter accepts response headers as the third tuple item.
+        return (
+            {
+                "status": "logged_in",
+                "username": username,
+                "session_id": token,
+            },
+            200,
+            {
+                "Set-Cookie": "session_id={}; Path=/; HttpOnly; SameSite=Lax".format(token),
+            },
+        )
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return {"status": "error", "message": str(exc)}
 
