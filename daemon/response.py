@@ -239,7 +239,7 @@ class Response():
         :rtypes bytes: encoded HTTP response header.
         """
         # Ensure _content is set
-        if not hasattr(self, '_content') or self._content is None:
+        if not hasattr(self, '_content') or self._content is None or self._content is False:
             self._content = b""
         elif isinstance(self._content,bytes):
             self._content = self._content

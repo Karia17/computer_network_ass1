@@ -409,7 +409,7 @@ class HttpAdapter:
                         raise TypeError("Response headers must be a dictionary")
 
                     for key,value in extra_headers.items():
-                        if key.lower() == "set-cookies":
+                        if key.lower() == "set-cookie":
                             if isinstance(value,(list,tuple)):
                                 cookies = value
                             else:
@@ -435,12 +435,6 @@ class HttpAdapter:
                         resp.headers.setdefault(
                             "Content-Type",
                             "text/plain; charset=utf-8"
-                        )
-                    elif isinstance(hook_res,bytes):
-                        body_bytes = str(hook_res).encode("utf-8")
-                        resp.headers.setdefault(
-                        "Content-Type",
-                        "application/octet-stream"
                         )
                     elif hook_res is None:
                         body_bytes = b""
