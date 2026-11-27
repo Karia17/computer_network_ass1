@@ -1,4 +1,4 @@
-"""Tracker APIs for peer discovery, chat channels, history, and notifications."""
+"""Tracker APIs for authentication, peer discovery, chat channels, message history, and notifications."""
 
 import json
 import secrets
@@ -52,7 +52,8 @@ def _username(data):
 
 def _session_username(headers):
     """Resolve username from Cookie: session_id=<token>."""
-    cookie_header = headers.get("cookie", "") if isinstance(headers, dict) else ""
+    #cookie_header = headers.get("cookie", "") if isinstance(headers, dict) else ""
+    cookie_header = headers.get("cookie", "") #Vì headers là một đối tượng CaseInsensitiveDict, nên không cần kiểm tra kiểu dữ liệu nữa
     token = None
     for part in cookie_header.split(";"):
         key, separator, value = part.strip().partition("=")
@@ -83,7 +84,7 @@ def login(headers, body):
             {
                 "status": "logged_in",
                 "username": username,
-                "session_id": token,
+                #"session_id": token, vì giảm rủi ro lộ token, nên không trả về session_id trong body, mà chỉ gửi qua cookie
             },
             200,
             {
