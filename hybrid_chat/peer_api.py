@@ -58,6 +58,9 @@ def _raw_http_request(peer, method, path, payload=None, timeout=8.0):
     local_ip = local_peer_info.get("ip")
     if not local_ip:
         raise RuntimeError("This daemon has no advertised local peer IP")
+    local_port = local_peer_info.get("port")
+    if isinstance(local_port, bool) or not isinstance(local_port, int) or not 1 <= local_port <= 65535:
+        raise RuntimeError("This daemon has no valid peer listening port")
 
     body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request_bytes = (
@@ -75,7 +78,9 @@ def _raw_http_request(peer, method, path, payload=None, timeout=8.0):
         remote_port=int(peer["port"]),
         interface_name=raw_interface,
         timeout=timeout,
-        local_port=local_peer_info.get("port"),
+        # Reuse the sole advertised/listening port; the dispatcher routes
+        # packets by that destination port and the remote (IP, port) tuple.
+        local_port=local_port,
     )
     try:
         sent = run_conn_send(raw_socket, conn_info, request_bytes)

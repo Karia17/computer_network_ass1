@@ -36,11 +36,8 @@ except ImportError:
 # Import streaprout packet dispatcher functions
 from .streaprous_packet_dispatcher import (
     start_packet_dispatcher,
-    stop_packet_dispatcher,
     get_packet_queue,
     remove_packet_queue,
-    stop_packet_dispatcher_port,
-    is_packet_port_registered,
     _packet_dispatcher_lock,
     _SYN_KEY,
 )
@@ -82,11 +79,10 @@ conn_struct = namedtuple('conn_struct', [
 ], defaults=(None, None, None, None, None))
 
 
-# Global table to manage multiple connection
+# Global table to manage connections sharing the peer's single listening port.
 # The mapping include {key: value} as { (client_ip, client_port): conn_struct }
 connections = {}
 connections_lock = threading.RLock()
-_outbound_local_ports = set()
 
 # Management structure to serialize the 3-way handshake
 # Each hand shake is manage by a unique ID client_key
@@ -737,40 +733,17 @@ def connect_raw(s: socket.socket, local_ip: str, remote_ip: str, remote_port: in
         if client_key in connections:
             raise ConnectionError("A raw connection to this peer is already active")
 
-    # Reuse the daemon's listening port when supplied. The peer startup already
-    # installs the matching RST rule, and the same raw dispatcher watches it.
-    # Otherwise allocate a temporary port and install the rule for that port.
-    temporary_local_port = local_port is None
-    if local_port is not None:
-        if isinstance(local_port, bool) or not 1 <= int(local_port) <= 65535:
-            raise ValueError("local_port must be from 1 to 65535")
-        local_port = int(local_port)
-    else:
-        local_port = None
-        for _ in range(128):
-            candidate = 49152 + secrets.randbelow(16384)
-            with connections_lock:
-                in_use = any(session.server_port == candidate for session in connections.values())
-            if (candidate != remote_port and not in_use
-                    and not is_packet_port_registered(candidate)):
-                local_port = candidate
-                break
-        if local_port is None:
-            raise OSError("Could not allocate a local raw TCP port")
-
-        # ADDED: match the RST suppression used by start_backend.py. The OS
-        # otherwise resets a SYN-ACK for this raw-managed client flow.
-        try:
-            from start_backend import setup_rst_block
-            setup_rst_block(local_ip, local_port)
-        except ImportError as exc:
-            raise RuntimeError("Could not configure kernel RST suppression") from exc
+    # A peer uses one raw dispatcher on its advertised listening port. Outbound
+    # connections reuse that same local port so the dispatcher can route both
+    # incoming SYNs and outgoing SYN-ACKs without per-connection listeners.
+    if local_port is None:
+        raise ValueError("local_port must be the peer's listening port")
+    if isinstance(local_port, bool) or not 1 <= int(local_port) <= 65535:
+        raise ValueError("local_port must be from 1 to 65535")
+    local_port = int(local_port)
 
     start_packet_dispatcher(s, local_port)
     packet_queue = get_packet_queue(client_key)
-    if temporary_local_port:
-        with connections_lock:
-            _outbound_local_ports.add(local_port)
     local_seq = secrets.randbits(32)
     syn = build_tcp_packet(
         local_ip, remote_ip, local_port, remote_port,
@@ -803,10 +776,6 @@ def connect_raw(s: socket.socket, local_ip: str, remote_ip: str, remote_port: in
             continue
         if flags & 0x04:
             remove_packet_queue(client_key)
-            if temporary_local_port:
-                with connections_lock:
-                    _outbound_local_ports.discard(local_port)
-                stop_packet_dispatcher_port(local_port)
             raise ConnectionError("Peer rejected the raw TCP connection (RST received)")
         if (flags & (0x02 | 0x10)) == (0x02 | 0x10) and pkt_ack == (local_seq + 1) % (2**32):
             remote_seq = pkt_seq
@@ -815,10 +784,6 @@ def connect_raw(s: socket.socket, local_ip: str, remote_ip: str, remote_port: in
 
     if remote_seq is None:
         remove_packet_queue(client_key)
-        if temporary_local_port:
-            with connections_lock:
-                _outbound_local_ports.discard(local_port)
-            stop_packet_dispatcher_port(local_port)
         raise TimeoutError("Timed out waiting for raw TCP SYN-ACK from peer")
 
     session = conn_struct(
@@ -852,10 +817,6 @@ def connect_raw(s: socket.socket, local_ip: str, remote_ip: str, remote_port: in
         )
     except OSError:
         _discard_connection(client_key, established)
-        if temporary_local_port:
-            with connections_lock:
-                _outbound_local_ports.discard(local_port)
-            stop_packet_dispatcher_port(local_port)
         raise
     return established
 
@@ -1268,11 +1229,6 @@ def close_connection(s: socket.socket, conn_info: conn_struct):
         s.sendto(ip + fin, (session.client_ip, 0))
     finally:
         _discard_connection(key, session)
-        with connections_lock:
-            is_outbound = conn_info.server_port in _outbound_local_ports
-            _outbound_local_ports.discard(conn_info.server_port)
-        if is_outbound:
-            stop_packet_dispatcher_port(conn_info.server_port)
 
 
 def close_all_connections():
