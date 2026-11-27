@@ -20,6 +20,17 @@ sessions = {}                  # session_id -> username
 notifications = {}             # username -> list[dict]
 session_lock = threading.RLock()
 
+# Demo accounts for the lightweight login endpoint.
+ACCOUNTS = {
+    "user1": "pass1",
+    "user2": "pass2",
+    "user3": "pass3",
+    "user4": "pass4",
+    "user5": "pass5",
+    "user6": "pass6",
+    "user7": "pass7",
+}
+
 
 def _json_body(body):
     if isinstance(body, bytes):
@@ -58,7 +69,12 @@ def _session_username(headers):
 def login(headers, body):
     """Create a lightweight session for APIs that require a Cookie."""
     try:
-        username = _username(_json_body(body))
+        data = _json_body(body)
+        username = _username(data)
+        password = data.get("password")
+        if not isinstance(password, str) or ACCOUNTS.get(username) != password:
+            raise ValueError("Invalid username or password")
+
         token = secrets.token_urlsafe(24)
         with session_lock:
             sessions[token] = username
