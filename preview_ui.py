@@ -20,10 +20,13 @@ class UIPreviewHandler(http.server.SimpleHTTPRequestHandler):
         # Tách query parameters nếu có
         clean_path = path.split('?')[0].split('#')[0].lstrip('/')
         
-        # Nếu truy cập /, /index.html, /chat.html, /login.html -> ánh xạ vào thư mục www/
-        if clean_path in ('', 'index.html', 'chat.html', 'login.html', 'form.html'):
-            target = 'index.html' if clean_path == '' else clean_path
-            return os.path.join(BASE_DIR, 'www', target)
+        # Mặc định khi vào trang chủ -> mở thẳng chat.html để xem UI
+        if clean_path == '':
+            clean_path = 'chat.html'
+        
+        # Nếu truy cập các file trong www/
+        if clean_path in ('index.html', 'chat.html', 'login.html', 'form.html'):
+            return os.path.join(BASE_DIR, 'www', clean_path)
             
         # Các đường dẫn khác (như /static/css/chat.css) giữ nguyên theo thư mục gốc
         return super().translate_path(path)
