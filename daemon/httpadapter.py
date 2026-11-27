@@ -252,7 +252,6 @@ class HttpAdapter:
             while True:
                 chunk = run_conn_recv(raw_socket, conn_info)
                 if not chunk:
-                    close_connection(raw_socket, conn_info)
                     return
                 data += chunk
                 if b"\r\n\r\n" not in data:
@@ -340,15 +339,16 @@ class HttpAdapter:
         finally:
             # Send response using streaprous raw connection
             response = response if isinstance(response, bytes) else response.encode("utf-8")
-            print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
-            #
-            # TODO run_conn_send packet
-            # run_conn_send(..)
-            run_conn_send(raw_socket, conn_info, response)
-                
-            # Wait longer to ensure response is transmitted, client processes it, and sends ACK
-            import time
-            time.sleep(0.5)
+            if response:
+                print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
+                #
+                # TODO run_conn_send packet
+                # run_conn_send(..)
+                run_conn_send(raw_socket, conn_info, response)
+                    
+                # Wait longer to ensure response is transmitted, client processes it, and sends ACK
+                import time
+                time.sleep(0.5)
                 
             # Close connection with FIN packet
             #
@@ -475,6 +475,7 @@ class HttpAdapter:
         :param resp: (Response) The res:class:`Response <Response>` object.
         :rtype: cookies - A dictionary of cookie key-value pairs.
         """
+
         return dict(req.cookies or {})
 
     def build_response(self, req, resp):
