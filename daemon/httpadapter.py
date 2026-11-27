@@ -104,8 +104,8 @@ class HttpAdapter:
         self.conn = conn
         self.connaddr = addr
 
-        req = self.request
-        resp = self.response
+        req = Request()
+        resp = Response(req)
 
         response = b""
 
@@ -216,12 +216,7 @@ class HttpAdapter:
                 "{}".format(e)
             )
 
-            response = (
-                b"HTTP/1.1 500 Internal Server Error\r\n"
-                b"Content-Length: 0\r\n"
-                b"Connection: close\r\n"
-                b"\r\n"
-            )
+            response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 
         conn.sendall(response)
         conn.close()
@@ -238,9 +233,9 @@ class HttpAdapter:
         :param routes (dict): The route mapping for dispatching requests.
         """
         # Request handler
-        req = self.request
+        req = Request()
         # Response handler
-        resp = self.response
+        resp = Response(req)
 
         print("[HttpAdapter] Invoke handle_client_raw for {}:{}".format(conn_info.client_ip, conn_info.client_port))
 
@@ -335,7 +330,7 @@ class HttpAdapter:
                 response = resp.build_response(req)
         except Exception as e:
             print(f"[HttpAdapter] Error executing hook: {e}")
-            response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n"
+            response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         finally:
             # Send response using streaprous raw connection
             response = response if isinstance(response, bytes) else response.encode("utf-8")
@@ -369,9 +364,9 @@ class HttpAdapter:
         :param routes (dict): The route mapping for dispatching requests.
         """
         # Request handler
-        req = self.request
+        req = Request()
         # Response handler
-        resp = self.response
+        resp = Response(req)
 
         addr = writer.get_extra_info("peername")
         print("[HttpAdapter] Invoke handle_client_coroutine connection {})".format(addr))
@@ -430,11 +425,15 @@ class HttpAdapter:
                         )
                     elif isinstance(hook_res, str):
                         body_bytes = hook_res.encode("utf-8")
+                        resp.headers.setdefault(
+                            "Content-Type",
+                            "text/plain; charset=utf-8"
+                        )
                     elif isinstance(hook_res, bytes):
                         body_bytes = hook_res
                         resp.headers.setdefault(
                             "Content-Type",
-                            "text/plain; charset=utf-8"
+                            "application/octet-stream"
                         )
                     elif hook_res is None:
                         body_bytes = b""
@@ -449,7 +448,7 @@ class HttpAdapter:
 
         except Exception as e:
             print(f"[HttpAdapter] Error executing async hook: {e}")
-            response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n"
+            response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             # Build response
             #print("[HttpAdapter] Start **ASYNC** build_response with type {}".format(type(req)))
         try:
@@ -487,6 +486,7 @@ class HttpAdapter:
         response.reason = response.raw.reason
         response.status_code = resp.status_code
 
+        response.headers = CaseInsensitiveDict(resp.headers)
         if isinstance(req.url, bytes):
             response.url = req.url.decode("utf-8")
         else:

@@ -211,7 +211,7 @@ class Response():
                 break
 
         base_real = os.path.realpath(base_dir)
-        filepath = os.path.join(base_dir, rel_path)
+        filepath = os.path.realpath(os.path.join(base_dir,rel_path))
 
         print("[Response] Serving the object at location {}".format(filepath))
             #
@@ -310,6 +310,9 @@ class Response():
             header_lines.append("{}: {}".format(key, value))
 
         for cookie in self._set_cookie_headers:
+            if "\r" in cookie or "\n" in cookie:
+                raise ValueError("Invalid Set-Cookie")
+
             header_lines.append(f"Set-Cookie: {cookie}")
 
         header_str = status_line + "\r\n".join(header_lines) + "\r\n\r\n"
@@ -323,7 +326,6 @@ class Response():
 
         :rtype bytes: Encoded 404 response.
         """
-        body = b"404 Not Found"
         return (
                 "HTTP/1.1 404 Not Found\r\n"
                 "Accept-Ranges: bytes\r\n"
@@ -352,7 +354,11 @@ class Response():
                 content = envelop_content.encode("utf-8")
             else:
                 content = json.dumps(envelop_content).encode("utf-8")
-            self.headers["Content-Type"] = "application/json"
+
+            if isinstance(envelop_content,(dict,list)):
+                self.headers.setdefault(
+                    "Content-Type", "application/json"
+                )
             self._content = content
             return self.build_response_header(request) + content
         if not request or not request.path:

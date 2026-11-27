@@ -51,7 +51,6 @@ class Request():
         "_raw_body",
         "reason",
         "cookies",
-        "body",
         "routes",
         "hook",
     ]
@@ -79,6 +78,7 @@ class Request():
         self.hook = None
         self.version = None
         self.query = ''
+        self.auth = None
 
     def extract_request_line(self, request):
         try:
@@ -102,7 +102,7 @@ class Request():
                 key, val = line.split(':', 1)
                 key = key.strip()
                 val = val.strip()
-                headers[key.strip()] = val.strip()
+                headers[key] = val
         return headers
 
     def fetch_headers_body(self, request):
@@ -405,6 +405,7 @@ class Request():
 
             decoded_bytes = base64.b64decode(
                     encoded.strip(),
+                    validate=True
             )
             credentials = decoded_bytes.decode(
                     "utf-8"
