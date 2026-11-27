@@ -17,8 +17,6 @@ daemon.request
 This module provides a Request object to manage and persist 
 request settings (cookies, auth, proxies).
 """
-import json as jsonlib
-from urllib.parse import urlencode
 from .dictionary import CaseInsensitiveDict
 
 class Request():
@@ -73,8 +71,6 @@ class Request():
         self.routes = {}
         #: Hook point for routed mapped-path
         self.hook = None
-        self.version = None
-        self.query = ''
 
     def extract_request_line(self, request):
         try:
@@ -85,18 +81,18 @@ class Request():
             if path == '/':
                 path = '/index.html'
         except Exception:
-            return None, None, None
+            return None, None
 
         return method, path, version
              
     def prepare_headers(self, request):
         """Prepares the given HTTP headers."""
         lines = request.split('\r\n')
-        headers = CaseInsensitiveDict()
+        headers = {}
         for line in lines[1:]:
             if ': ' in line:
                 key, val = line.split(': ', 1)
-                headers[key.strip()] = val.strip()
+                headers[key.lower()] = val
         return headers
 
     def fetch_headers_body(self, request):
@@ -114,10 +110,6 @@ class Request():
         # Prepare the request line from the request header
         print("[Request] prepare request missg {}".format(request))
         self.method, self.path, self.version = self.extract_request_line(request)
-        if self.path and '?' in self.path:
-            self.path, _, self.query = self.path.partition('?')
-        else:
-            self.query = ''
         print("[Request] {} path {} version {}".format(self.method, self.path, self.version))
 
         #
@@ -130,9 +122,7 @@ class Request():
         # self._raw_body =...
         # self.headers = ...
         
-        self._raw_headers, self._raw_body = self.fetch_headers_body(request)
-        self.headers = self.prepare_headers(self._raw_headers)
-        self.body = self._raw_body
+        self.prepare_headers(self._raw_headers)
         print("[Request] Parsed headers: {}".format(self.headers))
 
         #
@@ -142,7 +132,7 @@ class Request():
         # TODO manage the webapp hook in this mounting point
         #
         
-        if routes is not None and not routes == {}:
+        if not routes == {}:
             self.routes = routes
             print("[Request] Routing METHOD {} path {}".format(self.method, self.path))
             self.hook = routes.get((self.method, self.path))
@@ -153,41 +143,15 @@ class Request():
             #
 
         cookies = self.headers.get('cookie', '')
-        #
-        #  TODO: implement the cookie function here
-        #        by parsing the header            #
-        #
-        self.cookies = {}
-        if cookies:
-            for item in cookies.split(';'):
-                if '=' in item:
-                    k, v = item.strip().split('=', 1)
-                    self.cookies[k] = v
+            #
+            #  TODO: implement the cookie function here
+            #        by parsing the header            #
 
         return
 
     def prepare_body(self, data, files, json=None):
-        body = None
-        if json is not None:
-            body = jsonlib.dumps(json).encode("utf-8")
-            if self.headers is None:
-                self.headers = CaseInsensitiveDict()
-            self.headers["Content-Type"] = "application/json"
-        elif data:
-            if isinstance(data, dict):
-                body = urlencode(data).encode("utf-8")
-                if self.headers is None:
-                    self.headers = CaseInsensitiveDict()
-                self.headers["Content-Type"] = "application/x-www-form-urlencoded"
-            elif isinstance(data, str):
-                body = data.encode("utf-8")
-            else:
-                body = data
-        elif files:
-            pass
-
-        self.body = body
         self.prepare_content_length(self.body)
+        self.body = body
         #
         # TODO prepare the request authentication
         #
@@ -196,16 +160,7 @@ class Request():
 
 
     def prepare_content_length(self, body):
-        if self.headers is None:
-            self.headers = CaseInsensitiveDict()
-        if body is None:
-            self.headers["Content-Length"] = "0"
-        elif isinstance(body, str):
-            self.headers["Content-Length"] = str(len(body.encode('utf-8')))
-        elif isinstance(body, (bytes, bytearray)):
-            self.headers["Content-Length"] = str(len(body))
-        else:
-            self.headers["Content-Length"] = str(len(str(body)))
+        self.headers["Content-Length"] = "0"
         #
         # TODO prepare the request authentication
         #
