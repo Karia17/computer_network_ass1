@@ -47,7 +47,8 @@ if __name__ == "__main__":
             print(f"👉 Trang Giới thiệu: http://127.0.0.1:{PORT}/index.html")
             print("=" * 65)
             print("Nhấn Ctrl + C để dừng server bất kỳ lúc nào.\n")
-            httpd.serve_forever()
+            # poll_interval=0.5 giúp Windows bắt phím Ctrl+C ngay lập tức
+            httpd.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
         print("\n[UI Preview] Đã dừng server.")
         sys.exit(0)
