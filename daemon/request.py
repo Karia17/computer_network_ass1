@@ -127,7 +127,7 @@ class Request():
         # todo implement
         self._raw_headers, self._raw_body = self.fetch_headers_body(request) 
         self.headers = self.prepare_headers(self._raw_headers)  
-        self.body = self._raw_body 
+        self.prepare_body(self._raw_body, files=None, json=None)
         # end implement
         #self.prepare_headers(self._raw_headers)
         print("[Request] Parsed headers: {}".format(self.headers))

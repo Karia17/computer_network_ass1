@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 import queue
+import secrets
 from collections import namedtuple
 
 try:
@@ -38,6 +39,8 @@ from .streaprous_packet_dispatcher import (
     stop_packet_dispatcher,
     get_packet_queue,
     remove_packet_queue,
+    stop_packet_dispatcher_port,
+    is_packet_port_registered,
     _packet_dispatcher_lock,
     _SYN_KEY,
 )
@@ -83,6 +86,7 @@ conn_struct = namedtuple('conn_struct', [
 # The mapping include {key: value} as { (client_ip, client_port): conn_struct }
 connections = {}
 connections_lock = threading.RLock()
+_outbound_local_ports = set()
 
 # Management structure to serialize the 3-way handshake
 # Each hand shake is manage by a unique ID client_key
@@ -703,6 +707,159 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
         raise
 
 
+def connect_raw(s: socket.socket, local_ip: str, remote_ip: str, remote_port: int,
+                interface_name: str = None, timeout: float = 5.0,
+                local_port: int = None) -> conn_struct:
+    """ADDED: initiate a raw TCP connection to a peer and return its session.
+
+    This is the client-side counterpart to :func:`accept`. It performs the
+    three-way handshake with raw TCP packets, registers the temporary local
+    source port with the shared packet dispatcher, and initializes the same
+    transport buffers used by ``run_conn_send``/``run_conn_recv``.
+
+    The caller must pass the daemon's shared raw socket and close the returned
+    session with ``close_connection``. As with the existing raw server, the OS
+    must not inject TCP RST packets for this raw-managed flow.
+    """
+    if not 1 <= int(remote_port) <= 65535:
+        raise ValueError("remote_port must be from 1 to 65535")
+    if timeout <= 0:
+        raise ValueError("timeout must be positive")
+    remote_port = int(remote_port)
+    if local_ip == "0.0.0.0":
+        local_ip = get_interface_ip(interface_name)
+    # Validate IPv4 addresses before reserving transport state.
+    socket.inet_aton(local_ip)
+    socket.inet_aton(remote_ip)
+
+    client_key = (remote_ip, remote_port)
+    with connections_lock:
+        if client_key in connections:
+            raise ConnectionError("A raw connection to this peer is already active")
+
+    # Reuse the daemon's listening port when supplied. The peer startup already
+    # installs the matching RST rule, and the same raw dispatcher watches it.
+    # Otherwise allocate a temporary port and install the rule for that port.
+    temporary_local_port = local_port is None
+    if local_port is not None:
+        if isinstance(local_port, bool) or not 1 <= int(local_port) <= 65535:
+            raise ValueError("local_port must be from 1 to 65535")
+        local_port = int(local_port)
+    else:
+        local_port = None
+        for _ in range(128):
+            candidate = 49152 + secrets.randbelow(16384)
+            with connections_lock:
+                in_use = any(session.server_port == candidate for session in connections.values())
+            if (candidate != remote_port and not in_use
+                    and not is_packet_port_registered(candidate)):
+                local_port = candidate
+                break
+        if local_port is None:
+            raise OSError("Could not allocate a local raw TCP port")
+
+        # ADDED: match the RST suppression used by start_backend.py. The OS
+        # otherwise resets a SYN-ACK for this raw-managed client flow.
+        try:
+            from start_backend import setup_rst_block
+            setup_rst_block(local_ip, local_port)
+        except ImportError as exc:
+            raise RuntimeError("Could not configure kernel RST suppression") from exc
+
+    start_packet_dispatcher(s, local_port)
+    packet_queue = get_packet_queue(client_key)
+    if temporary_local_port:
+        with connections_lock:
+            _outbound_local_ports.add(local_port)
+    local_seq = secrets.randbits(32)
+    syn = build_tcp_packet(
+        local_ip, remote_ip, local_port, remote_port,
+        seq=local_seq, ack_seq=0, syn=1,
+    )
+    s.sendto(
+        build_ip_header(local_ip, remote_ip, socket.IPPROTO_TCP, len(syn)) + syn,
+        (remote_ip, 0),
+    )
+
+    deadline = time.monotonic() + timeout
+    remote_seq = remote_window = None
+    while time.monotonic() < deadline:
+        try:
+            packet, _ = packet_queue.get(timeout=min(0.2, max(0.01, deadline - time.monotonic())))
+        except queue.Empty:
+            continue
+        if len(packet) < 40:
+            continue
+        ihl = (packet[0] & 0x0F) * 4
+        tcp = packet[ihl:]
+        if ihl < 20 or len(tcp) < 20:
+            continue
+        src_port, dst_port, pkt_seq, pkt_ack, offset, flags, window, _, _ = struct.unpack(
+            "!HHLLBBHHH", tcp[:20]
+        )
+        if (socket.inet_ntoa(packet[12:16]) != remote_ip
+                or socket.inet_ntoa(packet[16:20]) != local_ip
+                or src_port != remote_port or dst_port != local_port):
+            continue
+        if flags & 0x04:
+            remove_packet_queue(client_key)
+            if temporary_local_port:
+                with connections_lock:
+                    _outbound_local_ports.discard(local_port)
+                stop_packet_dispatcher_port(local_port)
+            raise ConnectionError("Peer rejected the raw TCP connection (RST received)")
+        if (flags & (0x02 | 0x10)) == (0x02 | 0x10) and pkt_ack == (local_seq + 1) % (2**32):
+            remote_seq = pkt_seq
+            remote_window = window
+            break
+
+    if remote_seq is None:
+        remove_packet_queue(client_key)
+        if temporary_local_port:
+            with connections_lock:
+                _outbound_local_ports.discard(local_port)
+            stop_packet_dispatcher_port(local_port)
+        raise TimeoutError("Timed out waiting for raw TCP SYN-ACK from peer")
+
+    session = conn_struct(
+        client_ip=remote_ip,
+        client_port=remote_port,
+        server_ip=local_ip,
+        server_port=local_port,
+        state="SYN_RCVD",
+        server_seq=local_seq,
+        client_seq=remote_seq,
+        expected_final_ack=0,
+        last_activity=time.time(),
+    )
+    established = _create_established_session(
+        session, remote_ip, remote_port, local_ip, local_port,
+        (remote_seq + 1) % (2**32), (local_seq + 1) % (2**32), remote_window,
+    )
+    with connections_lock:
+        connections[client_key] = established
+
+    final_ack = build_tcp_packet(
+        local_ip, remote_ip, local_port, remote_port,
+        seq=(local_seq + 1) % (2**32),
+        ack_seq=(remote_seq + 1) % (2**32), ack=1,
+        window=RCV_WIN_SIZE * MSS,
+    )
+    try:
+        s.sendto(
+            build_ip_header(local_ip, remote_ip, socket.IPPROTO_TCP, len(final_ack)) + final_ack,
+            (remote_ip, 0),
+        )
+    except OSError:
+        _discard_connection(client_key, established)
+        if temporary_local_port:
+            with connections_lock:
+                _outbound_local_ports.discard(local_port)
+            stop_packet_dispatcher_port(local_port)
+        raise
+    return established
+
+
 def _buffer_final_ack_data(s, session, tcp_packet):
     """Preserve payload/FIN carried by the last packet of the handshake."""
     header_len = (tcp_packet[12] >> 4) * 4
@@ -809,13 +966,14 @@ def _process_sender_ack(s, session, ack_seq, window):
     return new_ack
 
 
-def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
+def run_conn_recv(s: socket.socket, conn_info: conn_struct, timeout: float = None) -> bytes:
     """Read contiguous stream bytes; HTTP framing belongs to the adapter.
 
     The connection lock allows only one packet consumer at a time.
     Application reads use the receive buffer lock and can run during a send.
     """
     key = (conn_info.client_ip, conn_info.client_port)
+    deadline = None if timeout is None else time.monotonic() + timeout
     with connections_lock:
         session = connections.get(key)
         if (not _same_connection(session, conn_info)
@@ -838,14 +996,21 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                 return data
             if eof:
                 return b""
+            if deadline is not None and time.monotonic() >= deadline:
+                return b""
             # Drain buffered bytes above even while sender waits for peer ACKs.
             # Only packet consumption and sender-state changes need this lock.
             if not session.lock.acquire(timeout=0.05):
                 continue
             try:
                 try:
-                    packet, _ = packet_queue.get(timeout=0.2)
+                    wait_time = 0.2
+                    if deadline is not None:
+                        wait_time = min(wait_time, max(0.01, deadline - time.monotonic()))
+                    packet, _ = packet_queue.get(timeout=wait_time)
                 except queue.Empty:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return b""
                     continue
                 with connections_lock:
                     current = connections.get(key)
@@ -1103,6 +1268,11 @@ def close_connection(s: socket.socket, conn_info: conn_struct):
         s.sendto(ip + fin, (session.client_ip, 0))
     finally:
         _discard_connection(key, session)
+        with connections_lock:
+            is_outbound = conn_info.server_port in _outbound_local_ports
+            _outbound_local_ports.discard(conn_info.server_port)
+        if is_outbound:
+            stop_packet_dispatcher_port(conn_info.server_port)
 
 
 def close_all_connections():

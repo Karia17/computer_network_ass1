@@ -34,11 +34,12 @@ _packet_dispatcher_running = False
 _packet_dispatcher_lock = threading.Lock()
 _current_listen_port = None
 _current_raw_socket = None
+_current_listen_ports = set()
 
 
 _SYN_KEY = ("SYN", None)
 
-def _packet_dispatcher(s, listen_port):
+def _packet_dispatcher(s):
     global _packet_dispatcher_running
     s.settimeout(0.2)                      # lets the loop notice a stop request
     while _packet_dispatcher_running:
@@ -56,9 +57,11 @@ def _packet_dispatcher(s, listen_port):
                 continue
             src_port, dest_port = struct.unpack('!HH', tcp[:4])
 
-            # Verify the received packet matching the listen port
-            if dest_port != listen_port:   
-                continue
+            # A daemon may listen on its public port and open raw client
+            # connections from temporary source ports. Dispatch both kinds.
+            with _packet_dispatcher_lock:
+                if dest_port not in _current_listen_ports:
+                    continue
             flags = tcp[13]
             is_syn = (flags & 0x02) and not (flags & 0x10)
             is_ack = (flags & 0x10)
@@ -96,17 +99,22 @@ def start_packet_dispatcher(s: socket.socket, listen_port: int):
          listen_port 
     """
     global _packet_dispatcher_thread, _packet_dispatcher_running
+    global _current_raw_socket
 
     # Concurrently handle multiple connections
     with _packet_dispatcher_lock:
+        _current_listen_ports.add(listen_port)
         if _packet_dispatcher_running:
+            if _current_raw_socket is not s:
+                raise RuntimeError("Packet dispatcher already uses another raw socket")
             return
         _packet_dispatcher_running = True
+        _current_raw_socket = s
         _packet_dispatcher_thread = threading.Thread(
-            target=_packet_dispatcher, 
-            args=(s, listen_port),
+            target=_packet_dispatcher,
+            args=(s,),
             daemon=True,
-            name=f"packet-dispatcher-{listen_port}"
+            name="packet-dispatcher",
         )
         _packet_dispatcher_thread.start()
         print(f"[Sock_dispatcher] Start dispatching packet for port {listen_port}")
@@ -118,10 +126,25 @@ def stop_packet_dispatcher():
     Args: None
     """
     global _packet_dispatcher_running, _packet_dispatcher_thread
+    global _current_raw_socket
     with _packet_dispatcher_lock:
         _packet_dispatcher_running = False
+        _current_raw_socket = None
+        _current_listen_ports.clear()
     if _packet_dispatcher_thread:
         _packet_dispatcher_thread.join(timeout=2)
+
+
+def stop_packet_dispatcher_port(listen_port):
+    """Stop dispatching one temporary port while keeping the main listener."""
+    with _packet_dispatcher_lock:
+        _current_listen_ports.discard(listen_port)
+
+
+def is_packet_port_registered(listen_port):
+    """Return whether a port is already claimed by the shared dispatcher."""
+    with _packet_dispatcher_lock:
+        return listen_port in _current_listen_ports
 
 
 def get_packet_queue(client_key):

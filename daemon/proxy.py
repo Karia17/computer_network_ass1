@@ -45,7 +45,7 @@ _rr_indices = {}
 _rr_lock = threading.Lock()
 
 
-def forward_request(host, port, request):
+def forward_request(host, port, request): #tại sao ko kết nối đến obj backend?p;]\**0xg
     """
     Forwards an HTTP request to a backend server and retrieves the response.
 

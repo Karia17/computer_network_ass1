@@ -27,6 +27,7 @@ from .dictionary import CaseInsensitiveDict
 import asyncio
 import inspect
 import time
+import json
 
 # Import streaprous raw connection functions
 from streaprous_socket.streaprous_raw_connection import (
@@ -136,20 +137,27 @@ class HttpAdapter:
                 hook_res = req.hook(req.headers, req.body)
                 if inspect.iscoroutine(hook_res):
                     hook_res = asyncio.run(hook_res)
+                set_cookie = None
                 if isinstance(hook_res, dict):
-                    import json
-                    body_bytes = json.dumps(hook_res).encode("utf-8")
+                    payload = dict(hook_res)
+                    set_cookie = payload.pop("_set_cookie", None)
+                    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                elif isinstance(hook_res, list):
+                    body_bytes = json.dumps(hook_res, ensure_ascii=False).encode("utf-8")
                 elif isinstance(hook_res, str):
                     body_bytes = hook_res.encode("utf-8")
                 elif isinstance(hook_res, bytes):
                     body_bytes = hook_res
                 else:
                     body_bytes = str(hook_res).encode("utf-8")
+                cookie_header = (
+                    b"Set-Cookie: " + str(set_cookie).encode("utf-8") + b"\r\n"
+                    if set_cookie else b""
+                )
                 response = (
-                    b"HTTP/1.1 200 OK\r\n"
-                    b"Content-Type: application/json\r\n"
-                    b"Content-Length: " + str(len(body_bytes)).encode("utf-8") + b"\r\n"
-                    b"Connection: close\r\n\r\n" + body_bytes
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: " + str(len(body_bytes)).encode("ascii") + b"\r\n"
+                    b"Connection: close\r\n" + cookie_header + b"\r\n" + body_bytes
                 )
             else:
                 # Build response
@@ -215,20 +223,27 @@ class HttpAdapter:
                 hook_res = req.hook(req.headers, req.body)
                 if inspect.iscoroutine(hook_res):
                     hook_res = asyncio.run(hook_res)
+                set_cookie = None
                 if isinstance(hook_res, dict):
-                    import json
-                    body_bytes = json.dumps(hook_res).encode("utf-8")
+                    payload = dict(hook_res)
+                    set_cookie = payload.pop("_set_cookie", None)
+                    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                elif isinstance(hook_res, list):
+                    body_bytes = json.dumps(hook_res, ensure_ascii=False).encode("utf-8")
                 elif isinstance(hook_res, str):
                     body_bytes = hook_res.encode("utf-8")
                 elif isinstance(hook_res, bytes):
                     body_bytes = hook_res
                 else:
                     body_bytes = str(hook_res).encode("utf-8")
+                cookie_header = (
+                    b"Set-Cookie: " + str(set_cookie).encode("utf-8") + b"\r\n"
+                    if set_cookie else b""
+                )
                 response = (
-                    b"HTTP/1.1 200 OK\r\n"
-                    b"Content-Type: application/json\r\n"
-                    b"Content-Length: " + str(len(body_bytes)).encode("utf-8") + b"\r\n"
-                    b"Connection: close\r\n\r\n" + body_bytes
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: " + str(len(body_bytes)).encode("ascii") + b"\r\n"
+                    b"Connection: close\r\n" + cookie_header + b"\r\n" + body_bytes
                 )
             except Exception as e:
                 print(f"[HttpAdapter] Error executing hook: {e}")
@@ -289,20 +304,27 @@ class HttpAdapter:
                 hook_res = req.hook(req.headers, req.body)
                 if inspect.iscoroutine(hook_res):
                     hook_res = await hook_res
+                set_cookie = None
                 if isinstance(hook_res, dict):
-                    import json
-                    body_bytes = json.dumps(hook_res).encode("utf-8")
+                    payload = dict(hook_res)
+                    set_cookie = payload.pop("_set_cookie", None)
+                    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                elif isinstance(hook_res, list):
+                    body_bytes = json.dumps(hook_res, ensure_ascii=False).encode("utf-8")
                 elif isinstance(hook_res, str):
                     body_bytes = hook_res.encode("utf-8")
                 elif isinstance(hook_res, bytes):
                     body_bytes = hook_res
                 else:
                     body_bytes = str(hook_res).encode("utf-8")
+                cookie_header = (
+                    b"Set-Cookie: " + str(set_cookie).encode("utf-8") + b"\r\n"
+                    if set_cookie else b""
+                )
                 response = (
-                    b"HTTP/1.1 200 OK\r\n"
-                    b"Content-Type: application/json\r\n"
-                    b"Content-Length: " + str(len(body_bytes)).encode("utf-8") + b"\r\n"
-                    b"Connection: close\r\n\r\n" + body_bytes
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: " + str(len(body_bytes)).encode("ascii") + b"\r\n"
+                    b"Connection: close\r\n" + cookie_header + b"\r\n" + body_bytes
                 )
             except Exception as e:
                 print(f"[HttpAdapter] Error executing async hook: {e}")
@@ -333,8 +355,9 @@ class HttpAdapter:
                     key, value = pair.strip().split("=")
                     cookies[key] = value
         return cookies
-
-    def build_response(self, req, resp):
+    # !!hàm này dư do trong code đã có hàm build_response trong class Response
+    #  nên có thể xóa hàm này đi??
+    def build_response(self, req, resp): 
         """Builds a :class:`Response <Response>` object 
 
         :param req: The :class:`Request <Request>` used to generate the response.

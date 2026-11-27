@@ -246,7 +246,7 @@ class Response():
         }
         
         # Build HTTP response header string
-        status_line = "HTTP/1.1 200 OK\r\n"
+        status_line = "HTTP/1.1 200 OK\r\n" #bổ sung?
         header_lines = []
         for key, value in headers.items():
             header_lines.append("{}: {}".format(key, value))
@@ -255,12 +255,13 @@ class Response():
         return header_str.encode('utf-8')
 
 
-    def build_notfound(self):
+    def build_notfound(self):   #viết lại?
         """
         Constructs a standard 404 Not Found HTTP response.
 
         :rtype bytes: Encoded 404 response.
         """
+    
 
         return (
                 "HTTP/1.1 404 Not Found\r\n"

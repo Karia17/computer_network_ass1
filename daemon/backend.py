@@ -68,6 +68,9 @@ mode_async = "callback"
 #mode_async = "coroutine"
 mode_async = "threading"
 
+# Shared raw socket used by the raw listener and outbound P2P raw connections.
+raw_socket_server = None
+
 def handle_client(ip, port, conn, addr, routes):
     """
     Initializes an HttpAdapter instance and delegates the client handling logic to it.
@@ -175,7 +178,7 @@ def run_backend(ip, port, routes, interface=None):
     :param interface (str, optional): Network interface to bind to. Defaults to platform default.
     """
     # This global variable to configure the asynchrnous mode or not
-    global mode_async
+    global mode_async, raw_socket_server
 
     print("[Backend] run_backend with routes={}".format(routes))
     # Process async stream for registering the service and terminate
@@ -200,6 +203,7 @@ def run_backend(ip, port, routes, interface=None):
     try:
         # Create raw socket
         server = create_raw_socket()
+        raw_socket_server = server
         
         print("[Backend] Listening on port {}".format(port))
         if routes != {}:
