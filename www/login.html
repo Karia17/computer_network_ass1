@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Sign In — StreApRous Hybrid Chat</title>
   <link rel="stylesheet" href="/static/css/chat.css">
+  <script defer src="/static/js/api.js"></script>
+  <script defer src="/static/js/app.js"></script>
 </head>
 <body class="login-body">
 
@@ -15,7 +17,9 @@
     </div>
 
     <!-- Error message banner -->
-    <div id="login-error-msg" class="error-banner"></div>
+    <div id="login-error-msg" class="error-banner" role="alert"></div>
+
+    <p id="mock-mode" class="mock-mode" hidden></p>
 
     <form id="login-form">
       <div class="form-group">
@@ -54,60 +58,6 @@
       Faculty of Computer Science and Engineering — HCMUT VNU-HCM
     </div>
   </div>
-
-  <!-- Sign in & navigation script -->
-  <script>
-    document.getElementById('login-form').addEventListener('submit', async function(e) {
-      e.preventDefault();
-      const username = document.getElementById('username-input').value.trim();
-      const password = document.getElementById('password-input').value;
-      const errorDiv = document.getElementById('login-error-msg');
-      const submitBtn = document.getElementById('login-btn');
-
-      if (!username) {
-        errorDiv.textContent = 'Please enter your username!';
-        errorDiv.style.display = 'block';
-        return;
-      }
-
-      submitBtn.disabled = true;
-      submitBtn.textContent = 'Authenticating...';
-      errorDiv.style.display = 'none';
-
-      try {
-        // Send POST to /login endpoint
-        const response = await fetch('/login', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            username: username,
-            password: password
-          })
-        });
-
-        if (response.ok) {
-          // Store user info in sessionStorage for instant UI rendering
-          sessionStorage.setItem('current_user', username);
-          // Browser automatically stores Set-Cookie returned by the server
-          window.location.href = 'chat.html';
-        } else {
-          const errData = await response.json().catch(() => ({}));
-          errorDiv.textContent = errData.message || 'Login failed (Error code: ' + response.status + ')';
-          errorDiv.style.display = 'block';
-        }
-      } catch (err) {
-        // Fallback for preview / demo mode
-        console.warn('Backend not responding, redirecting in demo mode:', err);
-        sessionStorage.setItem('current_user', username);
-        window.location.href = 'chat.html';
-      } finally {
-        submitBtn.disabled = false;
-        submitBtn.textContent = 'Sign In & Join Network';
-      }
-    });
-  </script>
 
 </body>
 </html>
