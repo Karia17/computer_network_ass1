@@ -9,6 +9,7 @@ from datetime import datetime
 
 from daemon.streaprous import StreapRous
 from daemon.request import Request
+from hybrid_chat.peer_api import allocate_peer
 
 app = StreapRous()
 

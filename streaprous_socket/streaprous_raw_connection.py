@@ -23,6 +23,7 @@ import socket
 import struct
 import sys
 import threading
+import secrets
 import time
 import queue
 from collections import namedtuple
