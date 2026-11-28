@@ -5,10 +5,11 @@ import secrets
 import threading
 import time
 import uuid
+import ipaddress
 from datetime import datetime
 
 from daemon.streaprous import StreapRous
-
+from daemon.request import Request
 
 app = StreapRous()
 
@@ -16,7 +17,7 @@ peer_list = {}                 # peer_id -> peer record
 peer_list_lock = threading.RLock()
 channels = {}                  # channel -> {members: set[str], messages: list[dict]}
 channels_lock = threading.RLock()
-sessions = {}                  # session_id -> username
+sessions = {}                  # session_id -> {username, peer_id}
 notifications = {}             # username -> list[dict]
 session_lock = threading.RLock()
 
@@ -63,66 +64,156 @@ def _session_username(headers):
     if not token:
         return None
     with session_lock:
-        return sessions.get(token)
+        session = sessions.get(token)
+        if session is None:
+            return None
+        return session["username"]
 
 
 @app.route("/login/", methods=["POST"])
 def login(headers, body):
-    """Create a lightweight session for APIs that require a Cookie."""
-    try:
-        data = _json_body(body)
-        username = _username(data)
-        password = data.get("password")
-        if not isinstance(password, str) or ACCOUNTS.get(username) != password:
-            raise ValueError("Invalid username or password")
+    """Authenticate a user, allocate a peer, and create a session."""
+    auth_headers = {
+        "WWW-Authenticate": 'Basic realm="StreapRous"',
+        "Cache-Control": "no-store"
+    }
 
-        token = secrets.token_urlsafe(24)
-        with session_lock:
-            sessions[token] = username
-        # HttpAdapter accepts response headers as the third tuple item.
-        return (
-            {
-                "status": "logged_in",
-                "username": username,
-                #"session_id": token, vì giảm rủi ro lộ token, nên không trả về session_id trong body, mà chỉ gửi qua cookie
-            },
-            200,
-            {
-                "Set-Cookie": "session_id={}; Path=/; HttpOnly; SameSite=Lax".format(token),
-            },
-        )
-    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return {"status": "error", "message": str(exc)}
+    authorization = headers.get("Authorization", "")
+    try:
+        request = Request()
+        username, password = request.prepare_auth(authorization)
+    except ValueError:
+        return {
+            "status": "error",
+            "message": "Missing or invalid Basic Authentication"
+        }, 401, auth_headers
+
+    if (
+        not username
+        or not password
+        or ACCOUNTS.get(username) != password
+    ):
+        return {
+            "status": "error",
+            "message": "Invalid username or password"
+        }, 401, auth_headers
+
+    try:
+        peer_info = allocate_peer(username)
+    except (RuntimeError, OSError) as exc:
+        print(f"[Tracker] Peer allocation failed: {exc}")
+        return {
+            "status": "error",
+            "message": "Unable to initialize peer"
+        }, 503
+
+    token = secrets.token_urlsafe(24)
+
+    with session_lock:
+        sessions[token] = {
+            "username": username,
+            "peer_id": peer_info["peer_id"],
+        }
+
+    return (
+        {
+            "status": "success",
+            "username": username,
+            "peer_id": peer_info["peer_id"],
+            "ip": peer_info["ip"],
+            "port": peer_info["port"]
+        },
+        200,
+        {
+            "Set-Cookie": (
+                f"session_id={token}; Path=/; HttpOnly; SameSite=Lax"
+            ),
+            "Cache-Control": "no-store"
+        },
+    )
 
 
 @app.route("/submit-info/", methods=["POST"])
 def submit_info(headers, body):
-    """API 2: register/update the peer's online address at the Tracker."""
+    """Register or update a peer's online address at the Tracker."""
     try:
         data = _json_body(body)
-        peer_id, ip, username = data.get("peer_id"), data.get("ip"), data.get("username")
+
+        peer_id = data.get("peer_id")
+        ip = data.get("ip")
         port = data.get("port")
+        username = _username(data)
+
         if not isinstance(peer_id, str) or not peer_id.strip():
             raise ValueError("peer_id must be a non-empty string")
+
+        peer_id = peer_id.strip()
+
         if not isinstance(ip, str) or not ip.strip():
             raise ValueError("ip must be a non-empty string")
-        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+
+        ip = ip.strip()
+
+        try:
+            ipaddress.IPv4Address(ip)
+        except ValueError:
+            raise ValueError("ip must be a valid IPv4 address")
+
+        if (
+            isinstance(port, bool)
+            or not isinstance(port, int)
+            or not 1 <= port <= 65535
+        ):
             raise ValueError("port must be an integer from 1 to 65535")
-        if not isinstance(username, str) or not username.strip():
-            raise ValueError("username must be a non-empty string")
+
+        if username not in ACCOUNTS:
+            raise ValueError("Unknown username")
 
         with peer_list_lock:
-            peer_list[peer_id.strip()] = {
-                "peer_id": peer_id.strip(),
-                "ip": ip.strip(),
+            existing_peer = peer_list.get(peer_id)
+
+            if existing_peer is not None:
+                if (
+                    existing_peer["username"] != username
+                    or existing_peer["ip"] != ip
+                    or existing_peer["port"] != port
+                ):
+                    return {
+                        "status": "error",
+                        "message": "Peer ID already exists with different information"
+                    }, 409
+
+            for other_id, peer in peer_list.items():
+                if (
+                    other_id != peer_id
+                    and peer["ip"] == ip
+                    and peer["port"] == port
+                    and peer["status"] == "online"
+                ):
+                    return {
+                        "status": "error",
+                        "message": "IP address and port are already in use"
+                    }, 409
+
+            peer_list[peer_id] = {
+                "peer_id": peer_id,
+                "ip": ip,
                 "port": port,
-                "username": username.strip(),
+                "username": username,
                 "status": "online",
                 "last_seen": time.time(),
             }
-        return {"status": "registered", "message": "Peer đã đăng ký thành công"}
-    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return {"status": "error", "message": str(exc)}
+
+        return {
+            "status": "registered",
+            "message": "Peer đã đăng ký thành công"
+        }, 200
+
+    except ValueError as exc:
+        return {
+            "status": "error",
+            "message": str(exc)
+        }, 400
 
 
 @app.route("/get-list/", methods=["GET"])
