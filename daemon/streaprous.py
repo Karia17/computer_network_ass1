@@ -99,7 +99,7 @@ class StreapRous:
                return sync_wrapper
         return decorator
 
-    def run(self):
+    def run(self, on_ready=None):
         """
         Start the backend server and begin handling requests.
 
@@ -112,5 +112,5 @@ class StreapRous:
             print("Rous app need to preapre address"
                   "by calling app.prepare_address(ip,port)")
 
-        create_backend(self.ip, self.port, self.routes)
+        create_backend(self.ip, self.port, self.routes, on_ready=on_ready)
         
