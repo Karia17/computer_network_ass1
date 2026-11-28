@@ -112,12 +112,19 @@ body {
   gap: 6px;
 }
 
-.user-details p {
+.user-details p,
+.user-status-line {
   font-size: 12px;
   color: var(--text-muted);
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.user-status-line .status-text {
+  color: var(--text-muted);
+  font-weight: 500;
 }
 
 .status-dot {
@@ -410,6 +417,17 @@ body {
   background-color: var(--msg-mine-bg);
   color: var(--msg-mine-text);
   border-top-right-radius: 2px;
+}
+
+.msg-text {
+  word-break: break-word;
+  line-height: 1.5;
+}
+
+.empty-chat-hint {
+  margin: auto;
+  padding: 40px 20px;
+  text-align: center;
 }
 
 /* Message Input Bar */
