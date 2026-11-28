@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="vi">
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>StreApRous Hybrid Chat — Kênh & Chat Trực Tiếp</title>
+  <title>StreApRous Hybrid Chat — Channels & Direct Messages</title>
   <link rel="stylesheet" href="/static/css/chat.css">
 </head>
 <body>
@@ -14,7 +14,7 @@
          SIDEBAR: Channel Management & Direct Chat (Peer Discovery)
          ====================================================================== -->
     <aside class="sidebar">
-      <!-- User Profile Header (Không hiển thị IP / Port) -->
+      <!-- User Profile Header (No IP or Port displayed) -->
       <div class="user-profile-card">
         <div class="user-info">
           <div class="user-avatar" id="user-avatar-badge">U</div>
@@ -24,24 +24,24 @@
             </h3>
             <p class="user-status-line">
               <span class="status-dot"></span>
-              <span class="status-text">Trực tuyến</span>
-              <!-- Giữ ẩn id current-port để tương thích code cũ nếu có script tham chiếu -->
+              <span class="status-text">Online</span>
+              <!-- Hidden field to preserve current-port ID for backward compatibility -->
               <span id="current-port" style="display: none;">0</span>
             </p>
           </div>
         </div>
-        <button id="logout-btn" type="button" class="logout-btn" title="Đăng xuất khỏi hệ thống">Đăng xuất</button>
+        <button id="logout-btn" type="button" class="logout-btn" title="Sign out of the system">Sign Out</button>
       </div>
 
       <!-- Scrollable Sections -->
       <div class="sidebar-sections">
         
-        <!-- Section 1: Kênh (Channel Listing) -->
+        <!-- Section 1: Channels (Channel Listing) -->
         <div class="sidebar-section">
           <div class="section-header">
-            <span class="section-title">Kênh</span>
-            <button id="add-channel-btn" class="section-action-btn" title="Tạo hoặc tham gia kênh mới">
-              <span>+ Tạo Kênh</span>
+            <span class="section-title">Channels</span>
+            <button id="add-channel-btn" class="section-action-btn" title="Create or join a new channel">
+              <span>+ Create Channel</span>
             </button>
           </div>
           <ul id="channel-list" class="item-list">
@@ -69,16 +69,15 @@
           </ul>
         </div>
 
-        <!-- Section 2: Chat (Direct Messages / P2P Chat - Không hiển thị IP / Port) -->
+        <!-- Section 2: Chat (Direct Messages / P2P Chat — No +Add Chat button) -->
         <div class="sidebar-section">
           <div class="section-header">
             <span class="section-title">Chat</span>
-            <button id="connect-peer-btn" class="section-action-btn" title="Bắt đầu cuộc trò chuyện mới">
-              <span>+ Thêm Chat</span>
-            </button>
+            <!-- Hidden button to safeguard TV 7 getElementById('connect-peer-btn') references without displaying in UI -->
+            <button id="connect-peer-btn" style="display: none;" aria-hidden="true"></button>
           </div>
           <ul id="peer-list" class="item-list">
-            <!-- Render danh sách Peer từ Tracker qua /get-list/ -->
+            <!-- Active peers populated from Tracker via /get-list/ -->
             <li class="list-item" data-type="direct" data-target="Alice" data-peer-id="peer_001" data-username="Alice">
               <div class="item-left">
                 <span class="status-dot"></span>
@@ -111,25 +110,25 @@
             <span id="current-channel-icon">#</span>
             <span id="current-channel-title">general</span>
           </h2>
-          <p id="current-channel-desc">Kênh thảo luận chung — Broadcast tới tất cả các thành viên</p>
+          <p id="current-channel-desc">Public channel — Broadcast messages to all connected peers</p>
         </div>
         <div class="chat-header-actions">
-          <button id="refresh-peers-btn" class="header-btn" title="Cập nhật danh sách từ Server">
-            ↻ Làm mới
+          <button id="refresh-peers-btn" class="header-btn" title="Refresh peer list from server">
+            ↻ Refresh
           </button>
         </div>
       </header>
 
-      <!-- Scrollable Message Window (Bắt buộc có thanh cuộn) -->
+      <!-- Scrollable Message Window -->
       <div id="message-container" class="message-container">
-        <!-- Render động danh sách tin nhắn tương ứng với Kênh hoặc Chat trực tiếp -->
+        <!-- Messages dynamically rendered according to active Channel or Direct Chat -->
       </div>
 
       <!-- Message Submission Bar -->
       <footer class="chat-input-bar">
-        <select id="msg-type-selector" class="destination-selector" title="Chọn phạm vi gửi">
-          <option value="broadcast">Broadcast (Toàn kênh)</option>
-          <option value="direct">Direct (Trực tiếp)</option>
+        <select id="msg-type-selector" class="destination-selector" title="Select message scope">
+          <option value="broadcast">Broadcast (Channel)</option>
+          <option value="direct">Direct (Private)</option>
         </select>
 
         <div class="input-wrapper">
@@ -137,13 +136,13 @@
             type="text" 
             id="message-input" 
             class="message-input" 
-            placeholder="Nhập nội dung tin nhắn... (Nhấn Enter để gửi)" 
+            placeholder="Type a message... (Press Enter to send)" 
             autocomplete="off"
           >
         </div>
 
-        <button id="send-btn" class="send-btn" title="Gửi tin nhắn">
-          <span>Gửi</span>
+        <button id="send-btn" class="send-btn" title="Send message">
+          <span>Send</span>
         </button>
       </footer>
 
@@ -152,90 +151,86 @@
   </div>
 
   <!-- ======================================================================
-       MODAL 1: Tạo / Tham gia Kênh mới (Channel Management)
+       MODAL 1: Create / Join Channel (Channel Management)
        ====================================================================== -->
   <div id="add-channel-modal" class="modal-overlay">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>Tạo hoặc tham gia Kênh</h3>
+        <h3>Create or Join Channel</h3>
         <button class="close-modal-btn" data-close="add-channel-modal">&times;</button>
       </div>
       <form id="add-channel-form">
         <div class="form-group">
-          <label for="new-channel-name">Tên Kênh:</label>
+          <label for="new-channel-name">Channel Name:</label>
           <input 
             type="text" 
             id="new-channel-name" 
             class="form-input" 
-            placeholder="vd: network-lab, assignment-1..." 
+            placeholder="e.g. network-lab, assignment-1..." 
             required
           >
         </div>
         <div class="modal-actions">
-          <button type="button" class="btn-secondary" data-close="add-channel-modal">Hủy</button>
-          <button type="submit" class="btn-primary">Tham gia Kênh</button>
+          <button type="button" class="btn-secondary" data-close="add-channel-modal">Cancel</button>
+          <button type="submit" class="btn-primary">Join Channel</button>
         </div>
       </form>
     </div>
   </div>
 
   <!-- ======================================================================
-       MODAL 2: Bắt đầu Chat / Kết nối Peer mới (Không hiển thị IP / Port trên UI)
+       MODAL 2: Fallback Peer Connect Modal (Retained in DOM for TV 7 compatibility)
        ====================================================================== -->
-  <div id="connect-peer-modal" class="modal-overlay">
+  <div id="connect-peer-modal" class="modal-overlay" style="display: none;">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>Bắt đầu Chat với Người dùng</h3>
+        <h3>Start Direct Chat</h3>
         <button class="close-modal-btn" data-close="connect-peer-modal">&times;</button>
       </div>
       <form id="connect-peer-form">
         <div class="form-group">
-          <label for="peer-username-input">Tên người dùng (Username):</label>
+          <label for="peer-username-input">Username:</label>
           <input 
             type="text" 
             id="peer-username-input" 
             class="form-input" 
-            placeholder="vd: Charlie, David..." 
-            required
+            placeholder="e.g. Charlie, David..." 
           >
         </div>
-
-        <!-- Giữ ẩn các trường IP/Port để TV 7 không bị lỗi null nếu script gọi getElementById -->
         <input type="hidden" id="peer-ip-input" value="127.0.0.1">
         <input type="hidden" id="peer-port-input" value="9000">
-
         <div class="modal-actions">
-          <button type="button" class="btn-secondary" data-close="connect-peer-modal">Hủy</button>
-          <button type="submit" class="btn-primary">Bắt đầu Chat</button>
+          <button type="button" class="btn-secondary" data-close="connect-peer-modal">Cancel</button>
+          <button type="submit" class="btn-primary">Start Chat</button>
         </div>
       </form>
     </div>
   </div>
 
   <!-- ======================================================================
-       BUILT-IN INTERACTION SCRIPT (Sẵn sàng cho TV 7 ghép logic API)
+       BUILT-IN INTERACTION SCRIPT (Ready for TV 7 API logic binding)
        ====================================================================== -->
   <script>
     (function() {
-      // 1. Khởi tạo trạng thái người dùng
-      const currentUser = sessionStorage.getItem('current_user') || 'Tôi';
+      // 1. Initialize user state
+      const currentUser = sessionStorage.getItem('current_user') || 'Me';
       document.getElementById('current-user').textContent = currentUser;
       document.getElementById('user-avatar-badge').textContent = currentUser.charAt(0).toUpperCase();
 
-      // Quản lý trạng thái xem hiện tại (Kênh hoặc Chat trực tiếp)
-      let currentMode = 'channel';  // 'channel' hoặc 'direct'
-      let currentTarget = 'general'; // Tên kênh hoặc tên Peer
+      // Active view state (Channel vs Direct Chat)
+      let currentMode = 'channel';  // 'channel' or 'direct'
+      let currentTarget = 'general'; // Channel name or Peer username
 
-      // Bộ nhớ tin nhắn mẫu (mock store) phân chia theo Kênh và Peer
+      // Mock message store categorized by Channel and Peer
       const messageStore = [
-        // Tin nhắn trong Kênh general
+        // Messages in general channel
         {
           message_id: 'msg_001',
           sender: 'Alice',
           receiver: 'all',
           channel: 'general',
           type: 'broadcast',
-          content: 'Hello everyone! Chào mừng các bạn đến với ứng dụng StreApRous Chat.',
+          content: 'Hello everyone! Welcome to the StreApRous Chat application.',
           timestamp: '2026-11-28T10:00:00'
         },
         {
@@ -244,27 +239,27 @@
           receiver: 'all',
           channel: 'general',
           type: 'broadcast',
-          content: 'Giao thức HTTP Cookies và socket non-blocking đã hoạt động mượt mà rồi nhé.',
+          content: 'HTTP session cookies and non-blocking sockets are functioning smoothly.',
           timestamp: '2026-11-28T10:05:15'
         },
-        // Tin nhắn riêng với Alice (Direct chat)
+        // Direct messages with Alice
         {
           message_id: 'msg_003',
           sender: 'Alice',
           receiver: currentUser,
           channel: 'direct',
           type: 'direct',
-          content: 'Chào bạn! Đây là khung chat trực tiếp giữa hai chúng ta.',
+          content: 'Hi there! This is a direct peer-to-peer chat session between us.',
           timestamp: '2026-11-28T10:10:00'
         },
-        // Tin nhắn riêng với Bob (Direct chat)
+        // Direct messages with Bob
         {
           message_id: 'msg_004',
           sender: 'Bob',
           receiver: currentUser,
           channel: 'direct',
           type: 'direct',
-          content: 'Bạn đã kiểm tra luồng phân kênh (Channel Management) chưa?',
+          content: 'Have you verified the channel management flow?',
           timestamp: '2026-11-28T10:12:30'
         }
       ];
@@ -274,7 +269,7 @@
       const sendBtn = document.getElementById('send-btn');
       const msgTypeSelector = document.getElementById('msg-type-selector');
 
-      // Tự cuộn xuống đáy
+      // Auto-scroll to bottom
       function scrollToBottom() {
         messageContainer.scrollTop = messageContainer.scrollHeight;
       }
@@ -285,7 +280,7 @@
         return div.innerHTML;
       }
 
-      // 2. Render tin nhắn phù hợp với Kênh hoặc Chat đang mở
+      // 2. Render messages matching the active Channel or Direct conversation
       function renderActiveMessages() {
         messageContainer.innerHTML = '';
 
@@ -293,7 +288,7 @@
           if (currentMode === 'channel') {
             return msg.type === 'broadcast' && msg.channel === currentTarget;
           } else {
-            // Chat trực tiếp giữa currentUser và target peer
+            // Direct chat between currentUser and target peer
             return msg.type === 'direct' && (
               (msg.sender === currentTarget && msg.receiver === currentUser) ||
               (msg.sender === currentUser && msg.receiver === currentTarget)
@@ -306,8 +301,8 @@
           emptyDiv.className = 'empty-chat-hint';
           emptyDiv.innerHTML = `
             <div style="text-align: center; color: var(--text-muted); margin: auto; padding: 40px 0;">
-              <p style="font-size: 15px; font-weight: 500;">Chưa có tin nhắn nào trong cuộc trò chuyện này.</p>
-              <p style="font-size: 13px; margin-top: 6px;">Hãy gửi tin nhắn đầu tiên để bắt đầu thảo luận!</p>
+              <p style="font-size: 15px; font-weight: 500;">No messages in this conversation yet.</p>
+              <p style="font-size: 13px; margin-top: 6px;">Send a message to start the conversation!</p>
             </div>
           `;
           messageContainer.appendChild(emptyDiv);
@@ -321,7 +316,7 @@
         scrollToBottom();
       }
 
-      // 3. Hàm append một tin nhắn vào DOM (Đúng quy chuẩn ID/Class của TV 7)
+      // 3. Append a single message to DOM (conforming to TV 7 contract)
       function appendMessageToDOM(msg) {
         const isMine = (msg.sender === currentUser);
         const wrapper = document.createElement('div');
@@ -337,9 +332,9 @@
             ${isMine ? '' : `<span class="msg-sender">${escapeHtml(msg.sender)}</span>`}
             <span class="msg-type-badge ${typeClass}">${typeLabel}</span>
             <span class="msg-time">${escapeHtml(timeStr)}</span>
-            ${isMine ? `<span class="msg-sender">Tôi</span>` : ''}
+            ${isMine ? `<span class="msg-sender">You</span>` : ''}
           </div>
-          <!-- BẤT BIẾN: Không có nút Sửa/Xóa tin nhắn. Chứa class msg-text theo hợp đồng TV 7 -->
+          <!-- IMMUTABLE: No edit/delete buttons. Contains class msg-text as required by TV 7 -->
           <div class="msg-bubble ${isMine ? 'msg-mine' : 'msg-peer'}">
             <div class="msg-text">${escapeHtml(msg.content)}</div>
           </div>
@@ -349,7 +344,7 @@
         scrollToBottom();
       }
 
-      // 4. Xử lý gửi tin nhắn
+      // 4. Handle sending messages
       async function handleSendMessage() {
         const text = messageInput.value.trim();
         if (!text) return;
@@ -369,10 +364,10 @@
           timestamp: new Date().toISOString()
         };
 
-        // Lưu vào store
+        // Add to store
         messageStore.push(newMsg);
 
-        // Hiển thị tức thì
+        // Immediate render
         const emptyHint = messageContainer.querySelector('.empty-chat-hint');
         if (emptyHint) emptyHint.remove();
         appendMessageToDOM(newMsg);
@@ -380,7 +375,7 @@
         messageInput.value = '';
         messageInput.focus();
 
-        // Gửi tới Backend (TV 5 API)
+        // Send to Backend (TV 5 API)
         const endpoint = (msgType === 'broadcast') ? '/broadcast-peer/' : '/send-peer/';
         try {
           await fetch(endpoint, {
@@ -389,7 +384,7 @@
             body: JSON.stringify(newMsg)
           });
         } catch (err) {
-          console.log('Tin nhắn gửi ở chế độ xem giao diện:', newMsg);
+          console.log('Message sent in UI preview mode:', newMsg);
         }
       }
 
@@ -401,74 +396,72 @@
         }
       });
 
-      // 5. Chuyển đổi chọn Kênh (Channel Selection)
+      // 5. Channel selection event listener
       document.getElementById('channel-list').addEventListener('click', function(e) {
         const item = e.target.closest('.list-item');
         if (!item) return;
 
-        // Bỏ active ở tất cả kênh và peer
+        // Deactivate all channels and peers
         document.querySelectorAll('.item-list .list-item').forEach(el => el.classList.remove('active'));
         item.classList.add('active');
 
         currentMode = 'channel';
         currentTarget = item.getAttribute('data-target') || 'general';
 
-        // Cập nhật Header
+        // Update Header
         document.getElementById('current-channel-icon').textContent = '#';
         document.getElementById('current-channel-title').textContent = currentTarget;
-        document.getElementById('current-channel-desc').textContent = `Kênh #${currentTarget} — Broadcast tin nhắn tới tất cả thành viên`;
+        document.getElementById('current-channel-desc').textContent = `Channel #${currentTarget} — Public discussion for all members`;
 
-        // Đồng bộ selector
+        // Sync selector
         msgTypeSelector.value = 'broadcast';
 
-        // Ẩn badge nếu có
+        // Hide unread badge if present
         const badge = item.querySelector('.unread-badge');
         if (badge) badge.style.display = 'none';
 
         renderActiveMessages();
       });
 
-      // 6. Chuyển đổi chọn Chat (Peer Selection) - BẤM VÀO ĐƯỢC
+      // 6. Direct Chat selection event listener
       document.getElementById('peer-list').addEventListener('click', function(e) {
         const item = e.target.closest('.list-item');
         if (!item) return;
 
-        // Bỏ active ở tất cả kênh và peer
+        // Deactivate all channels and peers
         document.querySelectorAll('.item-list .list-item').forEach(el => el.classList.remove('active'));
         item.classList.add('active');
 
         currentMode = 'direct';
-        currentTarget = item.getAttribute('data-target') || item.getAttribute('data-username') || 'Người dùng';
+        currentTarget = item.getAttribute('data-target') || item.getAttribute('data-username') || 'User';
 
-        // Cập nhật Header
+        // Update Header
         document.getElementById('current-channel-icon').textContent = '@';
         document.getElementById('current-channel-title').textContent = currentTarget;
-        document.getElementById('current-channel-desc').textContent = `Trò chuyện trực tiếp (P2P) với ${currentTarget}`;
+        document.getElementById('current-channel-desc').textContent = `Direct peer-to-peer chat with ${currentTarget}`;
 
-        // Đồng bộ selector
+        // Sync selector
         msgTypeSelector.value = 'direct';
 
-        // Ẩn badge nếu có
+        // Hide unread badge if present
         const badge = item.querySelector('.unread-badge');
         if (badge) badge.style.display = 'none';
 
         renderActiveMessages();
       });
 
-      // 7. Đồng bộ khi người dùng tự đổi selector gửi tin
+      // 7. Synchronize when user manually changes message scope selector
       msgTypeSelector.addEventListener('change', function() {
         if (this.value === 'direct' && currentMode === 'channel') {
-          // Tự động chuyển sang peer đầu tiên trong danh sách Chat nếu đang ở kênh
           const firstPeer = document.querySelector('#peer-list .list-item');
           if (firstPeer) firstPeer.click();
         } else if (this.value === 'broadcast' && currentMode === 'direct') {
-          // Tự động chuyển về kênh đầu tiên
           const firstChannel = document.querySelector('#channel-list .list-item');
           if (firstChannel) firstChannel.click();
         }
       });
 
-      // 8. Quản lý Modal
+      // 8. Modal Management
       function setupModal(triggerBtnId, modalId) {
         const trigger = document.getElementById(triggerBtnId);
         const modal = document.getElementById(modalId);
@@ -484,16 +477,15 @@
       }
 
       setupModal('add-channel-btn', 'add-channel-modal');
-      setupModal('connect-peer-btn', 'connect-peer-modal');
 
-      // Thêm kênh mới
+      // Create new channel
       document.getElementById('add-channel-form').addEventListener('submit', function(e) {
         e.preventDefault();
         const input = document.getElementById('new-channel-name');
         const channelName = input.value.trim().toLowerCase().replace(/\s+/g, '-');
         if (!channelName) return;
 
-        // Thêm vào UI
+        // Add to UI
         const channelList = document.getElementById('channel-list');
         const li = document.createElement('li');
         li.className = 'list-item';
@@ -510,59 +502,30 @@
 
         input.value = '';
         document.getElementById('add-channel-modal').classList.remove('active');
-        li.click(); // Tự chuyển sang kênh mới tạo
+        li.click(); // Automatically switch to the newly created channel
       });
 
-      // Bắt đầu chat mới với người dùng
-      document.getElementById('connect-peer-form').addEventListener('submit', function(e) {
-        e.preventDefault();
-        const input = document.getElementById('peer-username-input');
-        const peerName = input.value.trim();
-        if (!peerName) return;
-
-        // Thêm vào danh sách Chat
-        const peerList = document.getElementById('peer-list');
-        const li = document.createElement('li');
-        li.className = 'list-item';
-        li.setAttribute('data-type', 'direct');
-        li.setAttribute('data-target', peerName);
-        li.setAttribute('data-username', peerName);
-        li.setAttribute('data-peer-id', 'peer_' + Date.now());
-        li.innerHTML = `
-          <div class="item-left">
-            <span class="status-dot"></span>
-            <span class="item-name">${escapeHtml(peerName)}</span>
-          </div>
-          <span class="unread-badge" style="display: none;">0</span>
-        `;
-        peerList.appendChild(li);
-
-        input.value = '';
-        document.getElementById('connect-peer-modal').classList.remove('active');
-        li.click(); // Tự chuyển sang chat với người dùng mới
-      });
-
-      // 9. Nút Đăng xuất (Chắc chắn điều hướng trở về login.html)
+      // 9. Sign Out Button (Reliable redirection to login.html)
       document.getElementById('logout-btn').addEventListener('click', async function(e) {
         e.preventDefault();
         try {
           await fetch('/logout', { method: 'POST' });
         } catch (err) {
-          console.warn('Lỗi gọi API logout:', err);
+          console.warn('Logout API error:', err);
         }
         sessionStorage.clear();
         localStorage.clear();
-        // Điều hướng trở về trang đăng nhập
+        // Redirect back to login page
         window.location.href = 'login.html';
       });
 
-      // Render ban đầu
+      // Initial render
       renderActiveMessages();
 
     })();
   </script>
 
-  <!-- Script nâng cao của TV 7 (nếu có sau này) -->
+  <!-- External JS script by TV 7 (if added later) -->
   <script src="/static/js/chat.js" defer></script>
 
 </body>

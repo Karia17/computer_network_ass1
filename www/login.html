@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="vi">
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Đăng nhập — StreApRous Hybrid Chat</title>
+  <title>Sign In — StreApRous Hybrid Chat</title>
   <link rel="stylesheet" href="/static/css/chat.css">
 </head>
 <body class="login-body">
@@ -11,51 +11,51 @@
   <div class="login-card">
     <div class="login-header">
       <h1>StreApRous Chat</h1>
-      <p>Ứng dụng Hybrid Chat P2P & Xác thực Session Cookie</p>
+      <p>Hybrid P2P Chat Application & Session Cookie Authentication</p>
     </div>
 
-    <!-- Vùng hiển thị lỗi khi đăng nhập thất bại -->
+    <!-- Error message banner -->
     <div id="login-error-msg" class="error-banner"></div>
 
     <form id="login-form">
       <div class="form-group">
-        <label for="username-input">Tên người dùng (Username):</label>
+        <label for="username-input">Username:</label>
         <input 
           type="text" 
           id="username-input" 
           class="form-input" 
-          placeholder="Nhập tên tài khoản (vd: Alice, Bob, NamKhanh...)" 
+          placeholder="Enter username (e.g. Alice, Bob, NamKhanh)..." 
           required 
           autocomplete="username"
         >
       </div>
 
       <div class="form-group">
-        <label for="password-input">Mật khẩu (Password):</label>
+        <label for="password-input">Password:</label>
         <input 
           type="password" 
           id="password-input" 
           class="form-input" 
-          placeholder="Nhập mật khẩu của bạn..." 
+          placeholder="Enter your password..." 
           required 
           autocomplete="current-password"
         >
       </div>
 
-      <!-- Hidden field giữ tương thích nếu TV 7 có truy vấn getElementById('port-input') -->
+      <!-- Hidden field for compatibility with TV 7 querySelector/getElementById -->
       <input type="hidden" id="port-input" value="0">
 
       <button type="submit" id="login-btn" class="send-btn" style="width: 100%; justify-content: center; margin-top: 24px;">
-        Đăng nhập & Tham gia mạng
+        Sign In & Join Network
       </button>
     </form>
 
     <div style="text-align: center; margin-top: 24px; font-size: 12px; color: var(--text-muted);">
-      Khoa Khoa học & Kỹ thuật Máy tính — ĐH Bách Khoa ĐHQG-HCM
+      Faculty of Computer Science and Engineering — HCMUT VNU-HCM
     </div>
   </div>
 
-  <!-- Script xử lý đăng nhập & điều hướng -->
+  <!-- Sign in & navigation script -->
   <script>
     document.getElementById('login-form').addEventListener('submit', async function(e) {
       e.preventDefault();
@@ -65,17 +65,17 @@
       const submitBtn = document.getElementById('login-btn');
 
       if (!username) {
-        errorDiv.textContent = 'Vui lòng nhập tên người dùng!';
+        errorDiv.textContent = 'Please enter your username!';
         errorDiv.style.display = 'block';
         return;
       }
 
       submitBtn.disabled = true;
-      submitBtn.textContent = 'Đang xác thực...';
+      submitBtn.textContent = 'Authenticating...';
       errorDiv.style.display = 'none';
 
       try {
-        // Gửi POST tới endpoint /login
+        // Send POST to /login endpoint
         const response = await fetch('/login', {
           method: 'POST',
           headers: {
@@ -88,23 +88,23 @@
         });
 
         if (response.ok) {
-          // Lưu thông tin người dùng vào sessionStorage để UI hiển thị tức thì
+          // Store user info in sessionStorage for instant UI rendering
           sessionStorage.setItem('current_user', username);
-          // Trình duyệt tự lưu Cookie session_id do server trả về
+          // Browser automatically stores Set-Cookie returned by the server
           window.location.href = 'chat.html';
         } else {
           const errData = await response.json().catch(() => ({}));
-          errorDiv.textContent = errData.message || 'Đăng nhập không thành công (Mã lỗi: ' + response.status + ')';
+          errorDiv.textContent = errData.message || 'Login failed (Error code: ' + response.status + ')';
           errorDiv.style.display = 'block';
         }
       } catch (err) {
-        // Dự phòng cho trường hợp chạy trực tiếp frontend (mock preview demo)
-        console.warn('Backend chưa phản hồi, chuyển hướng chế độ demo:', err);
+        // Fallback for preview / demo mode
+        console.warn('Backend not responding, redirecting in demo mode:', err);
         sessionStorage.setItem('current_user', username);
         window.location.href = 'chat.html';
       } finally {
         submitBtn.disabled = false;
-        submitBtn.textContent = 'Đăng nhập & Tham gia mạng';
+        submitBtn.textContent = 'Sign In & Join Network';
       }
     });
   </script>
