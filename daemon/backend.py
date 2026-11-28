@@ -67,6 +67,7 @@ sel = selectors.DefaultSelector()
 mode_async = "callback"
 #mode_async = "coroutine"
 mode_async = "threading"
+raw_socket_server = None
 
 def handle_client(ip, port, conn, addr, routes):
     """
@@ -174,6 +175,8 @@ def run_backend(ip, port, routes, interface=None):
     :param routes (dict): Dictionary of route handlers.
     :param interface (str, optional): Network interface to bind to. Defaults to platform default.
     """
+    global raw_socket_server
+
     # This global variable to configure the asynchrnous mode or not
     global mode_async
 
@@ -200,6 +203,7 @@ def run_backend(ip, port, routes, interface=None):
     try:
         # Create raw socket
         server = create_raw_socket()
+        raw_socket_server = server
         
         print("[Backend] Listening on port {}".format(port))
         if routes != {}:
