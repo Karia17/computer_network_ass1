@@ -4,7 +4,6 @@ import json
 import secrets
 import threading
 import time
-import uuid
 import ipaddress
 from datetime import datetime
 
@@ -17,8 +16,9 @@ peer_list = {}                 # peer_id -> peer record
 peer_list_lock = threading.RLock()
 channels = {}                  # channel -> {members: set[str], messages: list[dict]}
 channels_lock = threading.RLock()
+private_messages = {}          # (user1, user2) -> list[dict]
+private_messages_lock = threading.RLock()
 sessions = {}                  # session_id -> {username, peer_id}
-notifications = {}             # username -> list[dict]
 session_lock = threading.RLock()
 
 # Demo accounts for the lightweight login endpoint.
@@ -32,7 +32,6 @@ ACCOUNTS = {
     "user7": "pass7",
 }
 
-
 def _json_body(body):
     if isinstance(body, bytes):
         body = body.decode("utf-8")
@@ -43,17 +42,13 @@ def _json_body(body):
         raise ValueError("JSON body must be a JSON object")
     return value
 
-
 def _username(data):
     name = data.get("username")
     if not isinstance(name, str) or not name.strip():
         raise ValueError("username must be a non-empty string")
     return name.strip()
 
-
 def _session_username(headers):
-    """Resolve username from Cookie: session_id=<token>."""
-    #cookie_header = headers.get("cookie", "") if isinstance(headers, dict) else ""
     cookie_header = headers.get("cookie", "") #Vì headers là một đối tượng CaseInsensitiveDict, nên không cần kiểm tra kiểu dữ liệu nữa
     token = None
     for part in cookie_header.split(";"):
@@ -69,10 +64,8 @@ def _session_username(headers):
             return None
         return session["username"]
 
-
 @app.route("/login/", methods=["POST"])
 def login(headers, body):
-    """Authenticate a user, allocate a peer, and create a session."""
     auth_headers = {
         "WWW-Authenticate": 'Basic realm="StreapRous"',
         "Cache-Control": "no-store"
@@ -132,10 +125,8 @@ def login(headers, body):
         },
     )
 
-
 @app.route("/submit-info/", methods=["POST"])
 def submit_info(headers, body):
-    """Register or update a peer's online address at the Tracker."""
     try:
         data = _json_body(body)
 
@@ -218,134 +209,293 @@ def submit_info(headers, body):
 
 @app.route("/get-list/", methods=["GET"])
 def get_list(headers, body):
-    """API 3: return an array of active peer records; requires session Cookie."""
     if not _session_username(headers):
-        return {"status": "error", "message": "Missing or invalid session cookie"}
+        return {
+            "status": "error",
+            "message": "Missing or invalid session cookie"
+        }, 401, {
+            "WWW-Authenticate": 'Basic realm="StreapRous"',
+            "Cache-Control": "no-store"
+        }
     with peer_list_lock:
-        # Public contract intentionally omits internal status/last_seen fields.
         return [
-            {key: peer[key] for key in ("peer_id", "ip", "port", "username")}
+            {"peer_id": peer["peer_id"], "username": peer["username"], "ip": peer["ip"], "port": peer["port"], "status": peer["status"]}
             for peer in peer_list.values()
             if peer.get("status") == "online"
-        ]
+        ], 200
 
 
 @app.route("/add-list/", methods=["POST"])
 def add_list(headers, body):
-    """API 4: create a channel if needed and add the user as a member."""
+    username = _session_username(headers)
+    if not username:
+        return {
+            "status": "error",
+            "message": "Missing or invalid session cookie"
+        }, 401, {
+            "WWW-Authenticate": 'Basic realm="StreapRous"',
+            "Cache-Control": "no-store"
+        }
     try:
         data = _json_body(body)
         channel = data.get("channel")
-        username = _username(data)
+        if "username" in data and data["username"] != username:
+            return {
+                "status": "error",
+                "message": "Username does not match the session"
+            }, 403
         if not isinstance(channel, str) or not channel.strip():
             raise ValueError("channel must be a non-empty string")
         channel = channel.strip()
         with channels_lock:
             record = channels.setdefault(channel, {"members": set(), "messages": []})
             record["members"].add(username)
-        return {"status": "joined", "channel": channel}
-    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return {"status": "error", "message": str(exc)}
-
+        return {"status": "joined", "channel": channel}, 200
+    except ValueError as exc:
+        return {
+            "status": "error",
+            "message": str(exc)
+        }, 400
 
 @app.route("/channel-list/", methods=["GET"])
 def channel_list(headers, body):
-    """List channels joined by the username authenticated by the session Cookie."""
     username = _session_username(headers)
     if not username:
-        return {"status": "error", "message": "Missing or invalid session cookie"}
+        return {
+            "status": "error",
+            "message": "Missing or invalid session cookie"
+        }, 401, {
+            "WWW-Authenticate": 'Basic realm="StreapRous"',
+            "Cache-Control": "no-store"
+        }
     with channels_lock:
         joined = [
             {"channel": name, "members_count": len(record["members"])}
             for name, record in channels.items()
             if username in record["members"]
         ]
-    return {"channels": joined}
+    return {"channels": joined}, 200
 
 
 @app.route("/submit-message/", methods=["POST"])
 def submit_message(headers, body):
-    """Store an immutable channel message and queue notifications for members.
+    username = _session_username(headers)
+    if not username:
+        return {
+            "status": "error",
+            "message": "Missing or invalid session cookie"
+        }, 401, {
+            "WWW-Authenticate": 'Basic realm="StreapRous"',
+            "Cache-Control": "no-store"
+        }
 
-    P2P live delivery remains the responsibility of the peer APIs. This
-    Tracker endpoint provides channel history/notification support for the UI.
-    """
     try:
         data = _json_body(body)
-        username = _session_username(headers)
-        if not username:
-            raise ValueError("Missing or invalid session cookie")
-        if data.get("username") and data["username"] != username:
-            raise ValueError("username does not match the session")
+
+        if data.get("sender") != username:
+            return {
+                "status": "error",
+                "message": "Sender does not match the session"
+            }, 403
+
+        message_id = data.get("message_id")
+        receiver = data.get("receiver")
         channel = data.get("channel")
+        message_type = data.get("type")
         content = data.get("content")
-        if not isinstance(channel, str) or not channel.strip():
-            raise ValueError("channel must be a non-empty string")
+        timestamp = data.get("timestamp")
+
+        if not isinstance(message_id, str) or not message_id.strip():
+            raise ValueError("message_id must be a non-empty string")
+
+        if not isinstance(receiver, str) or not receiver.strip():
+            raise ValueError("receiver must be a non-empty string")
+
+        if message_type not in ("private", "broadcast"):
+            raise ValueError("Invalid message type")
+
         if not isinstance(content, str) or not content.strip():
             raise ValueError("content must be a non-empty string")
-        channel = channel.strip()
-        with channels_lock:
-            record = channels.get(channel)
-            if record is None or username not in record["members"]:
-                raise ValueError("User must join the channel before sending messages")
-            now = datetime.now()
-            message = {
-                "msg_id": "msg_{}_{}".format(now.strftime("%Y%m%d_%H%M%S"), uuid.uuid4().hex[:8]),
-                "sender": username,
-                "channel": channel,
-                "content": content,
-                "timestamp": now.strftime("%H:%M:%S"),
-            }
-            # Messages are append-only; there are intentionally no edit/delete APIs.
-            record["messages"].append(message)
-            with session_lock:
-                for member in record["members"]:
-                    if member != username:
-                        notifications.setdefault(member, []).append({
-                            "type": "new_message",
-                            "channel": channel,
-                            "message": dict(message),
-                        })
-        return {"status": "sent", "message": message}
-    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return {"status": "error", "message": str(exc)}
+
+        if not isinstance(timestamp, str):
+            raise ValueError("Invalid timestamp")
+
+        try:
+            datetime.fromisoformat(timestamp)
+        except ValueError:
+            raise ValueError("timestamp must be in ISO 8601 format")
+
+        if message_type == "private":
+            if receiver not in ACCOUNTS:
+                raise ValueError("Unknown receiver")
+
+            if receiver == username:
+                raise ValueError("Cannot send a private message to yourself")
+
+            if channel is not None:
+                raise ValueError("Private messages must not have a channel")
+
+        else:
+            if receiver != "all":
+                raise ValueError("Broadcast receiver must be all")
+
+            if not isinstance(channel, str) or not channel.strip():
+                raise ValueError("channel must be a non-empty string")
+
+            channel = channel.strip()
+
+        message = {
+            "message_id": message_id,
+            "sender": username,
+            "receiver": receiver,
+            "channel": channel,
+            "type": message_type,
+            "content": content,
+            "timestamp": timestamp
+        }
+
+        if message_type == "private":
+            conversation_key = tuple(sorted((username, receiver)))
+
+            with private_messages_lock:
+                history = private_messages.setdefault(
+                    conversation_key, []
+                )
+
+                for existing in history:
+                    if existing["message_id"] == message_id:
+                        if existing == message:
+                            return {
+                                "status": "stored",
+                                "message": existing
+                            }, 200
+
+                        return {
+                            "status": "error",
+                            "message": "Message ID already exists"
+                        }, 409
+
+                history.append(message)
+
+        else:
+            with channels_lock:
+                record = channels.get(channel)
+
+                if record is None or username not in record["members"]:
+                    return {
+                        "status": "error",
+                        "message": "User must join the channel before sending messages"
+                    }, 403
+
+                history = record["messages"]
+
+                for existing in history:
+                    if existing["message_id"] == message_id:
+                        if existing == message:
+                            return {
+                                "status": "stored",
+                                "message": existing
+                            }, 200
+
+                        return {
+                            "status": "error",
+                            "message": "Message ID already exists"
+                        }, 409
+
+                history.append(message)
+
+        return {
+            "status": "stored",
+            "message": message
+        }, 200
+
+    except ValueError as exc:
+        return {
+            "status": "error",
+            "message": str(exc)
+        }, 400
 
 
 @app.route("/get-messages/", methods=["POST"])
 def get_messages(headers, body):
-    """Return the channel history for the scrollable UI message window."""
-    try:
-        data = _json_body(body)
-        username = _session_username(headers)
-        if not username:
-            raise ValueError("Missing or invalid session cookie")
-        if data.get("username") and data["username"] != username:
-            raise ValueError("username does not match the session")
-        channel = data.get("channel")
-        if not isinstance(channel, str) or not channel.strip():
-            raise ValueError("channel must be a non-empty string")
-        channel = channel.strip()
-        with channels_lock:
-            record = channels.get(channel)
-            if record is None or username not in record["members"]:
-                raise ValueError("User must join the channel before reading messages")
-            # Return copies; callers cannot mutate the Tracker's append-only log.
-            return {"channel": channel, "messages": [dict(item) for item in record["messages"]]}
-    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return {"status": "error", "message": str(exc)}
-
-
-@app.route("/notifications/", methods=["GET"])
-def get_notifications(headers, body):
-    """Poll and consume pending new-message notifications for this session."""
     username = _session_username(headers)
     if not username:
-        return {"status": "error", "message": "Missing or invalid session cookie"}
-    with session_lock:
-        pending = notifications.pop(username, [])
-    return {"notifications": pending}
+        return {
+            "status": "error",
+            "message": "Missing or invalid session cookie"
+        }, 401, {
+            "WWW-Authenticate": 'Basic realm="StreapRous"',
+            "Cache-Control": "no-store"
+        }
 
+    try:
+        data = _json_body(body)
+        message_type = data.get("type")
+
+        if message_type not in ("private", "broadcast"):
+            raise ValueError("Invalid message type")
+
+        if message_type == "private":
+            receiver = data.get("receiver")
+
+            if not isinstance(receiver, str) or not receiver.strip():
+                raise ValueError("receiver must be a non-empty string")
+
+            if receiver not in ACCOUNTS:
+                raise ValueError("Unknown receiver")
+
+            if receiver == username:
+                raise ValueError(
+                    "Cannot retrieve a conversation with yourself"
+                )
+
+            conversation_key = tuple(sorted((username, receiver)))
+
+            with private_messages_lock:
+                history = private_messages.get(conversation_key, [])
+                messages = [dict(item) for item in history]
+
+            return {
+                "type": "private",
+                "receiver": receiver,
+                "channel": None,
+                "messages": messages
+            }, 200
+
+        else:
+            channel = data.get("channel")
+
+            if not isinstance(channel, str) or not channel.strip():
+                raise ValueError("channel must be a non-empty string")
+
+            channel = channel.strip()
+
+            with channels_lock:
+                record = channels.get(channel)
+
+                if record is None or username not in record["members"]:
+                    return {
+                        "status": "error",
+                        "message": "User must join the channel before reading messages"
+                    }, 403
+
+                messages = [
+                    dict(item) for item in record["messages"]
+                ]
+
+            return {
+                "type": "broadcast",
+                "receiver": "all",
+                "channel": channel,
+                "messages": messages
+            }, 200
+
+    except ValueError as exc:
+        return {
+            "status": "error",
+            "message": str(exc)
+        }, 400
 
 if __name__ == "__main__":
-    app.prepare_address("0.0.0.0", 8001)
+    app.prepare_address("0.0.0.0", 9000)
     app.run()
