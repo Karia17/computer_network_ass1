@@ -58,6 +58,7 @@ from streaprous_socket.streaprous_raw_connection import (
     run_conn_recv,
     run_conn_send,
     close_connection,
+    get_interface_ip,
     DEFAULT_INTERFACE_NAME
 )
 
@@ -67,6 +68,7 @@ sel = selectors.DefaultSelector()
 mode_async = "callback"
 #mode_async = "coroutine"
 mode_async = "threading"
+raw_socket_server = None
 
 def handle_client(ip, port, conn, addr, routes):
     """
@@ -163,7 +165,7 @@ async def async_server(ip="0.0.0.0", port=7000, routes={}):
     return
 
 
-def run_backend(ip, port, routes, interface=None):
+def run_backend(ip, port, routes, interface=None, on_ready=None):
     """
     Starts the backend server, binds to the specified IP and port, and listens for incoming
     connections using streaprous_raw_connection for external IPs or standard sockets for localhost.
@@ -175,7 +177,7 @@ def run_backend(ip, port, routes, interface=None):
     :param interface (str, optional): Network interface to bind to. Defaults to platform default.
     """
     # This global variable to configure the asynchrnous mode or not
-    global mode_async
+    global mode_async, raw_socket_server
 
     print("[Backend] run_backend with routes={}".format(routes))
     # Process async stream for registering the service and terminate
@@ -200,6 +202,12 @@ def run_backend(ip, port, routes, interface=None):
     try:
         # Create raw socket
         server = create_raw_socket()
+        raw_socket_server = server
+        if on_ready is not None:
+            local_ip = ip
+            if ip == "0.0.0.0":
+                local_ip = get_interface_ip(interface)
+            on_ready(server, local_ip, port)
         
         print("[Backend] Listening on port {}".format(port))
         if routes != {}:
@@ -291,7 +299,7 @@ def run_backend_standard(ip, port, routes):
     except Exception as e:
       print("Error: {}".format(e))
 
-def create_backend(ip, port, routes={}, interface=None):
+def create_backend(ip, port, routes={}, interface=None, on_ready=None):
     """
     Entry point for creating and running the backend server.
 
@@ -301,4 +309,4 @@ def create_backend(ip, port, routes={}, interface=None):
     :param interface (str, optional): Network interface to bind to. Defaults to platform default.
     """
 
-    run_backend(ip, port, routes, interface)
+    run_backend(ip, port, routes, interface, on_ready=on_ready)

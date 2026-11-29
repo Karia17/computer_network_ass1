@@ -386,7 +386,7 @@ class HttpAdapter:
                         else:
                             resp.headers[key] = value
                     if isinstance(hook_res, (dict,list)):
-                        body_bytes = json.dumps(hook_res).encode("utf-8")
+                        body_bytes = json.dumps(hook_res).encode("utf-8") + b"\n"
                         resp.headers.setdefault(
                             "Content-Type",
                             "application/json"
@@ -545,7 +545,7 @@ class HttpAdapter:
                         else:
                             resp.headers[key] = value
                     if isinstance(hook_res, (dict,list)):
-                        body_bytes = json.dumps(hook_res).encode("utf-8")
+                        body_bytes = json.dumps(hook_res).encode("utf-8") + b"\n"
                         resp.headers.setdefault(
                             "Content-Type",
                             "application/json"
