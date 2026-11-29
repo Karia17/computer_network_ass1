@@ -420,13 +420,10 @@ def allocate_peer(username):
                 if registered is not None:
                     return registered
 
-                advertise_ip = get_interface_ip(interface_name)
-                if not advertise_ip or advertise_ip.startswith("127."):
-                    raise RuntimeError("Could not detect a reachable IPv4 address for this peer")
                 peer_info = {
                     "peer_id": "peer_" + uuid.uuid4().hex,
                     "username": username,
-                    "ip": advertise_ip,
+                    "ip": get_interface_ip(interface_name),
                     "port": _allocate_peer_port(peer_list),
                 }
                 _allocated_peers[username] = dict(peer_info)

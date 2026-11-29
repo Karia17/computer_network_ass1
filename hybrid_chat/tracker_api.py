@@ -1,11 +1,10 @@
-"""Tracker APIs for authentication, peer discovery, chat channels, message history, and notifications."""
+"""Tracker APIs for authentication, peer discovery, channel membership."""
 
 import json
 import secrets
 import threading
 import time
 import ipaddress
-from datetime import datetime
 
 from daemon.streaprous import StreapRous
 from daemon.request import Request
@@ -15,10 +14,8 @@ app = StreapRous()
 
 peer_list = {}                 # peer_id -> peer record
 peer_list_lock = threading.RLock()
-channels = {}                  # channel -> {members: set[str], messages: list[dict]}
+channels = {}                  # channel -> set of usernames
 channels_lock = threading.RLock()
-private_messages = {}          # (user1, user2) -> list[dict]
-private_messages_lock = threading.RLock()
 sessions = {}                  # session_id -> {username, peer_id}
 session_lock = threading.RLock()
 
@@ -249,8 +246,7 @@ def add_list(headers, body):
             raise ValueError("channel must be a non-empty string")
         channel = channel.strip()
         with channels_lock:
-            record = channels.setdefault(channel, {"members": set(), "messages": []})
-            record["members"].add(username)
+            channels.setdefault(channel, set()).add(username)
         return {"status": "joined", "channel": channel}, 200
     except ValueError as exc:
         return {
@@ -271,231 +267,12 @@ def channel_list(headers, body):
         }
     with channels_lock:
         joined = [
-            {"channel": name, "members_count": len(record["members"])}
-            for name, record in channels.items()
-            if username in record["members"]
+            {"channel": name, "members_count": len(members)}
+            for name, members in channels.items()
+            if username in members
         ]
     return {"channels": joined}, 200
 
-
-@app.route("/submit-message/", methods=["POST"])
-def submit_message(headers, body):
-    username = _session_username(headers)
-    if not username:
-        return {
-            "status": "error",
-            "message": "Missing or invalid session cookie"
-        }, 401, {
-            "WWW-Authenticate": 'Basic realm="StreapRous"',
-            "Cache-Control": "no-store"
-        }
-
-    try:
-        data = _json_body(body)
-
-        if data.get("sender") != username:
-            return {
-                "status": "error",
-                "message": "Sender does not match the session"
-            }, 403
-
-        message_id = data.get("message_id")
-        receiver = data.get("receiver")
-        channel = data.get("channel")
-        message_type = data.get("type")
-        content = data.get("content")
-        timestamp = data.get("timestamp")
-
-        if not isinstance(message_id, str) or not message_id.strip():
-            raise ValueError("message_id must be a non-empty string")
-
-        if not isinstance(receiver, str) or not receiver.strip():
-            raise ValueError("receiver must be a non-empty string")
-
-        if message_type not in ("private", "broadcast"):
-            raise ValueError("Invalid message type")
-
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError("content must be a non-empty string")
-
-        if not isinstance(timestamp, str):
-            raise ValueError("Invalid timestamp")
-
-        try:
-            datetime.fromisoformat(timestamp)
-        except ValueError:
-            raise ValueError("timestamp must be in ISO 8601 format")
-
-        if message_type == "private":
-            if receiver not in ACCOUNTS:
-                raise ValueError("Unknown receiver")
-
-            if receiver == username:
-                raise ValueError("Cannot send a private message to yourself")
-
-            if channel is not None:
-                raise ValueError("Private messages must not have a channel")
-
-        else:
-            if receiver != "all":
-                raise ValueError("Broadcast receiver must be all")
-
-            if not isinstance(channel, str) or not channel.strip():
-                raise ValueError("channel must be a non-empty string")
-
-            channel = channel.strip()
-
-        message = {
-            "message_id": message_id,
-            "sender": username,
-            "receiver": receiver,
-            "channel": channel,
-            "type": message_type,
-            "content": content,
-            "timestamp": timestamp
-        }
-
-        if message_type == "private":
-            conversation_key = tuple(sorted((username, receiver)))
-
-            with private_messages_lock:
-                history = private_messages.setdefault(
-                    conversation_key, []
-                )
-
-                for existing in history:
-                    if existing["message_id"] == message_id:
-                        if existing == message:
-                            return {
-                                "status": "stored",
-                                "message": existing
-                            }, 200
-
-                        return {
-                            "status": "error",
-                            "message": "Message ID already exists"
-                        }, 409
-
-                history.append(message)
-
-        else:
-            with channels_lock:
-                record = channels.get(channel)
-
-                if record is None or username not in record["members"]:
-                    return {
-                        "status": "error",
-                        "message": "User must join the channel before sending messages"
-                    }, 403
-
-                history = record["messages"]
-
-                for existing in history:
-                    if existing["message_id"] == message_id:
-                        if existing == message:
-                            return {
-                                "status": "stored",
-                                "message": existing
-                            }, 200
-
-                        return {
-                            "status": "error",
-                            "message": "Message ID already exists"
-                        }, 409
-
-                history.append(message)
-
-        return {
-            "status": "stored",
-            "message": message
-        }, 200
-
-    except ValueError as exc:
-        return {
-            "status": "error",
-            "message": str(exc)
-        }, 400
-
-
-@app.route("/get-messages/", methods=["POST"])
-def get_messages(headers, body):
-    username = _session_username(headers)
-    if not username:
-        return {
-            "status": "error",
-            "message": "Missing or invalid session cookie"
-        }, 401, {
-            "WWW-Authenticate": 'Basic realm="StreapRous"',
-            "Cache-Control": "no-store"
-        }
-
-    try:
-        data = _json_body(body)
-        message_type = data.get("type")
-
-        if message_type not in ("private", "broadcast"):
-            raise ValueError("Invalid message type")
-
-        if message_type == "private":
-            receiver = data.get("receiver")
-
-            if not isinstance(receiver, str) or not receiver.strip():
-                raise ValueError("receiver must be a non-empty string")
-
-            if receiver not in ACCOUNTS:
-                raise ValueError("Unknown receiver")
-
-            if receiver == username:
-                raise ValueError(
-                    "Cannot retrieve a conversation with yourself"
-                )
-
-            conversation_key = tuple(sorted((username, receiver)))
-
-            with private_messages_lock:
-                history = private_messages.get(conversation_key, [])
-                messages = [dict(item) for item in history]
-
-            return {
-                "type": "private",
-                "receiver": receiver,
-                "channel": None,
-                "messages": messages
-            }, 200
-
-        else:
-            channel = data.get("channel")
-
-            if not isinstance(channel, str) or not channel.strip():
-                raise ValueError("channel must be a non-empty string")
-
-            channel = channel.strip()
-
-            with channels_lock:
-                record = channels.get(channel)
-
-                if record is None or username not in record["members"]:
-                    return {
-                        "status": "error",
-                        "message": "User must join the channel before reading messages"
-                    }, 403
-
-                messages = [
-                    dict(item) for item in record["messages"]
-                ]
-
-            return {
-                "type": "broadcast",
-                "receiver": "all",
-                "channel": channel,
-                "messages": messages
-            }, 200
-
-    except ValueError as exc:
-        return {
-            "status": "error",
-            "message": str(exc)
-        }, 400
 
 if __name__ == "__main__":
     # Keep the Tracker on StreapRous port 8001 for peer traffic and API requests.

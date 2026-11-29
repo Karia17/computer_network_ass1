@@ -1,8 +1,114 @@
-<html><body>
-<h1>Login</h1>
-<form method="POST" action="/login">
-  Username: <input name="username" type="text"><br>
-  Password: <input name="password" type="password"><br>
-  <input type="submit" value="Login">
-</form>
-</body></html>
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Đăng nhập — StreApRous Hybrid Chat</title>
+  <link rel="stylesheet" href="/static/css/chat.css">
+</head>
+<body class="login-body">
+
+  <div class="login-card">
+    <div class="login-header">
+      <h1>StreApRous Chat</h1>
+      <p>Ứng dụng Hybrid Chat P2P & Xác thực Session Cookie</p>
+    </div>
+
+    <!-- Vùng hiển thị lỗi khi đăng nhập thất bại -->
+    <div id="login-error-msg" class="error-banner"></div>
+
+    <form id="login-form">
+      <div class="form-group">
+        <label for="username-input">Tên người dùng (Username):</label>
+        <input 
+          type="text" 
+          id="username-input" 
+          class="form-input" 
+          placeholder="Nhập tên của bạn (vd: Khanh, Giang, Alice...)" 
+          required 
+          autocomplete="username"
+        >
+      </div>
+
+      <div class="form-group">
+        <label for="port-input">Cổng Peer Daemon (Port):</label>
+        <input 
+          type="number" 
+          id="port-input" 
+          class="form-input" 
+          placeholder="Cổng của peer này (vd: 9001, 9002...)" 
+          value="9001" 
+          min="1024" 
+          max="65535" 
+          required
+        >
+      </div>
+
+      <button type="submit" id="login-btn" class="send-btn" style="width: 100%; justify-content: center; margin-top: 24px;">
+        Đăng nhập & Tham gia mạng
+      </button>
+    </form>
+
+    <div style="text-align: center; margin-top: 24px; font-size: 12px; color: var(--text-muted);">
+      Khoa Khoa học & Kỹ thuật Máy tính — ĐH Bách Khoa ĐHQG-HCM
+    </div>
+  </div>
+
+  <!-- Script xử lý đăng nhập & điều hướng -->
+  <script>
+    document.getElementById('login-form').addEventListener('submit', async function(e) {
+      e.preventDefault();
+      const username = document.getElementById('username-input').value.trim();
+      const peerPort = parseInt(document.getElementById('port-input').value.trim(), 10);
+      const errorDiv = document.getElementById('login-error-msg');
+      const submitBtn = document.getElementById('login-btn');
+
+      if (!username) {
+        errorDiv.textContent = 'Vui lòng nhập tên người dùng!';
+        errorDiv.style.display = 'block';
+        return;
+      }
+
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Đang kết nối...';
+      errorDiv.style.display = 'none';
+
+      try {
+        // Gửi POST tới endpoint /login/ hoặc /login
+        const response = await fetch('/login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            username: username,
+            peer_port: peerPort
+          })
+        });
+
+        if (response.ok) {
+          // Lưu tạm thông tin phiên vào sessionStorage để UI hiển thị tức thì
+          sessionStorage.setItem('current_user', username);
+          sessionStorage.setItem('current_port', peerPort);
+          // Trình duyệt đã tự lưu Set-Cookie do server trả về
+          window.location.href = '/chat.html';
+        } else {
+          const errData = await response.json().catch(() => ({}));
+          errorDiv.textContent = errData.message || 'Đăng nhập không thành công (Mã lỗi: ' + response.status + ')';
+          errorDiv.style.display = 'block';
+        }
+      } catch (err) {
+        // Dự phòng cho trường hợp chạy trực tiếp frontend (mock demo)
+        console.warn('Backend chưa phản hồi, chuyển hướng chế độ demo:', err);
+        sessionStorage.setItem('current_user', username);
+        sessionStorage.setItem('current_port', peerPort);
+        window.location.href = '/chat.html';
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Đăng nhập & Tham gia mạng';
+      }
+    });
+  </script>
+
+</body>
+</html>

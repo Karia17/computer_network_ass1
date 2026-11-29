@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>StreApRous Hybrid Chat — P2P & Channel Management</title>
+  <link rel="stylesheet" href="/static/css/chat.css">
+</head>
+<body>
+
+  <div class="app-container">
+
+    <!-- ======================================================================
+         SIDEBAR: Channel Management & Peer Discovery
+         ====================================================================== -->
+    <aside class="sidebar">
+      <!-- User Profile Header -->
+      <div class="user-profile-card">
+        <div class="user-info">
+          <div class="user-avatar" id="user-avatar-badge">U</div>
+          <div class="user-details">
+            <h3 id="current-user-display">
+              <span id="current-user">User</span>
+              <span class="status-dot"></span>
+            </h3>
+            <p>
+              <span>Port: </span>
+              <strong id="current-port">9001</strong>
+            </p>
+          </div>
+        </div>
+        <button id="logout-btn" class="logout-btn" title="Đăng xuất khỏi hệ thống">Đăng xuất</button>
+      </div>
+
+      <!-- Scrollable Sections -->
+      <div class="sidebar-sections">
+        
+        <!-- Section 1: Channel Listing -->
+        <div class="sidebar-section">
+          <div class="section-header">
+            <span class="section-title">Kênh đã tham gia</span>
+            <button id="add-channel-btn" class="section-action-btn" title="Tạo hoặc tham gia kênh mới">
+              <span>+ Tạo Kênh</span>
+            </button>
+          </div>
+          <ul id="channel-list" class="item-list">
+            <li class="list-item active" data-channel="general">
+              <div class="item-left">
+                <span class="item-icon">#</span>
+                <span class="item-name">general</span>
+              </div>
+              <span class="unread-badge" style="display: none;">0</span>
+            </li>
+            <li class="list-item" data-channel="dev-team">
+              <div class="item-left">
+                <span class="item-icon">#</span>
+                <span class="item-name">dev-team</span>
+              </div>
+              <span class="unread-badge">2</span>
+            </li>
+            <li class="list-item" data-channel="announcements">
+              <div class="item-left">
+                <span class="item-icon">#</span>
+                <span class="item-name">announcements</span>
+              </div>
+              <span class="unread-badge" style="display: none;">0</span>
+            </li>
+          </ul>
+        </div>
+
+        <!-- Section 2: Active Peer Discovery Listing (TV 5 Schema) -->
+        <div class="sidebar-section">
+          <div class="section-header">
+            <span class="section-title">Peer trong mạng (P2P)</span>
+            <button id="connect-peer-btn" class="section-action-btn" title="Khởi tạo kết nối P2P tới Peer khác">
+              <span>+ Kết nối Peer</span>
+            </button>
+          </div>
+          <ul id="peer-list" class="item-list">
+            <!-- Render động từ Tracker qua /get-list/ -->
+            <li class="list-item" data-peer-id="peer_001" data-port="9001" data-username="Alice">
+              <div class="item-left">
+                <span class="status-dot"></span>
+                <span class="item-name">Alice</span>
+              </div>
+              <span class="item-badge">:9001</span>
+            </li>
+            <li class="list-item" data-peer-id="peer_002" data-port="9002" data-username="Bob">
+              <div class="item-left">
+                <span class="status-dot"></span>
+                <span class="item-name">Bob</span>
+              </div>
+              <span class="item-badge">:9002</span>
+            </li>
+          </ul>
+        </div>
+
+      </div>
+    </aside>
+
+    <!-- ======================================================================
+         MAIN CHAT WINDOW (Scrollable Message Window & Input Bar)
+         ====================================================================== -->
+    <main class="chat-main">
+      
+      <!-- Chat Header -->
+      <header class="chat-header">
+        <div class="chat-header-info">
+          <h2>
+            <span id="current-channel-icon">#</span>
+            <span id="current-channel-title">general</span>
+          </h2>
+          <p id="current-channel-desc">Kênh thảo luận chung — Broadcast tới tất cả các Peer kết nối</p>
+        </div>
+        <div class="chat-header-actions">
+          <button id="refresh-peers-btn" class="header-btn" title="Cập nhật danh sách Peer từ Tracker">
+            ↻ Cập nhật Peer
+          </button>
+        </div>
+      </header>
+
+      <!-- Scrollable Message Window (Bắt buộc có thanh cuộn) -->
+      <div id="message-container" class="message-container">
+        
+        <!-- Mock tin nhắn ban đầu theo Schema TV 5 -->
+        <div class="msg-wrapper msg-peer" data-msg-id="msg_001">
+          <div class="msg-meta">
+            <span class="msg-sender">Alice</span>
+            <span class="msg-type-badge broadcast">Broadcast</span>
+            <span class="msg-time">20:30:00</span>
+          </div>
+          <!-- BẤT BIẾN: Không có nút Sửa/Xóa tin nhắn -->
+          <div class="msg-bubble">
+            Hello everyone! Chào mừng các bạn đến với mạng P2P StreApRous.
+          </div>
+        </div>
+
+        <div class="msg-wrapper msg-peer" data-msg-id="msg_002">
+          <div class="msg-meta">
+            <span class="msg-sender">Bob</span>
+            <span class="msg-type-badge direct">Direct</span>
+            <span class="msg-time">20:31:15</span>
+          </div>
+          <div class="msg-bubble">
+            Kết nối socket raw qua streaprous_socket đã thông luồng rồi nhé!
+          </div>
+        </div>
+
+      </div>
+
+      <!-- Message Submission Bar -->
+      <footer class="chat-input-bar">
+        <select id="msg-type-selector" class="destination-selector" title="Chọn phạm vi gửi">
+          <option value="broadcast">Broadcast (Toàn kênh)</option>
+          <option value="direct">Direct (Peer riêng)</option>
+        </select>
+
+        <div class="input-wrapper">
+          <input 
+            type="text" 
+            id="message-input" 
+            class="message-input" 
+            placeholder="Nhập nội dung tin nhắn... (Nhấn Enter để gửi)" 
+            autocomplete="off"
+          >
+        </div>
+
+        <button id="send-btn" class="send-btn" title="Gửi tin nhắn">
+          <span>Gửi</span>
+        </button>
+      </footer>
+
+    </main>
+
+  </div>
+
+  <!-- ======================================================================
+       MODAL 1: Tạo / Tham gia Kênh mới (Channel Management)
+       ====================================================================== -->
+  <div id="add-channel-modal" class="modal-overlay">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Tạo hoặc tham gia Kênh</h3>
+        <button class="close-modal-btn" data-close="add-channel-modal">&times;</button>
+      </div>
+      <form id="add-channel-form">
+        <div class="form-group">
+          <label for="new-channel-name">Tên Kênh:</label>
+          <input 
+            type="text" 
+            id="new-channel-name" 
+            class="form-input" 
+            placeholder="vd: network-lab, assignment-1..." 
+            required
+          >
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn-secondary" data-close="add-channel-modal">Hủy</button>
+          <button type="submit" class="btn-primary">Tham gia Kênh</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       MODAL 2: Kết nối Peer mới (P2P Connection Setup)
+       ====================================================================== -->
+  <div id="connect-peer-modal" class="modal-overlay">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Kết nối Peer mới</h3>
+        <button class="close-modal-btn" data-close="connect-peer-modal">&times;</button>
+      </div>
+      <form id="connect-peer-form">
+        <div class="form-group">
+          <label for="peer-ip-input">Địa chỉ IP đích:</label>
+          <input 
+            type="text" 
+            id="peer-ip-input" 
+            class="form-input" 
+            value="127.0.0.1" 
+            required
+          >
+        </div>
+        <div class="form-group">
+          <label for="peer-port-input">Cổng (Port) Peer đích:</label>
+          <input 
+            type="number" 
+            id="peer-port-input" 
+            class="form-input" 
+            placeholder="vd: 9002, 9003" 
+            min="1024" 
+            max="65535" 
+            required
+          >
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn-secondary" data-close="connect-peer-modal">Hủy</button>
+          <button type="submit" class="btn-primary">Kết nối P2P</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       BUILT-IN INTERACTION SCRIPT (Sẵn sàng cho TV 7 ghép logic API)
+       ====================================================================== -->
+  <script>
+    (function() {
+      // 1. Khởi tạo trạng thái người dùng
+      const currentUser = sessionStorage.getItem('current_user') || 'Tôi';
+      const currentPort = sessionStorage.getItem('current_port') || '9001';
+      document.getElementById('current-user').textContent = currentUser;
+      document.getElementById('current-port').textContent = currentPort;
+      document.getElementById('user-avatar-badge').textContent = currentUser.charAt(0).toUpperCase();
+
+      let activeChannel = 'general';
+      let activePeer = null;
+
+      const messageContainer = document.getElementById('message-container');
+      const messageInput = document.getElementById('message-input');
+      const sendBtn = document.getElementById('send-btn');
+      const msgTypeSelector = document.getElementById('msg-type-selector');
+
+      // Tự cuộn xuống đáy
+      function scrollToBottom() {
+        messageContainer.scrollTop = messageContainer.scrollHeight;
+      }
+      scrollToBottom();
+
+      // 2. Hàm thêm tin nhắn mới vào DOM (Schema TV 5)
+      function appendMessage(msg) {
+        const isMine = (msg.sender === currentUser);
+        const wrapper = document.createElement('div');
+        wrapper.className = `msg-wrapper ${isMine ? 'msg-mine' : 'msg-peer'}`;
+        wrapper.setAttribute('data-msg-id', msg.message_id || 'msg_' + Date.now());
+
+        const timeStr = msg.timestamp ? msg.timestamp.split('T')[1] || msg.timestamp : new Date().toLocaleTimeString();
+        const typeClass = msg.type === 'direct' ? 'direct' : 'broadcast';
+        const typeLabel = msg.type === 'direct' ? 'Direct' : 'Broadcast';
+
+        wrapper.innerHTML = `
+          <div class="msg-meta">
+            ${isMine ? '' : `<span class="msg-sender">${escapeHtml(msg.sender)}</span>`}
+            <span class="msg-type-badge ${typeClass}">${typeLabel}</span>
+            <span class="msg-time">${escapeHtml(timeStr)}</span>
+            ${isMine ? `<span class="msg-sender">Tôi</span>` : ''}
+          </div>
+          <div class="msg-bubble">
+            ${escapeHtml(msg.content)}
+          </div>
+        `;
+
+        messageContainer.appendChild(wrapper);
+        scrollToBottom();
+      }
+
+      function escapeHtml(text) {
+        const div = document.createElement('div');
+        div.textContent = text || '';
+        return div.innerHTML;
+      }
+
+      // 3. Xử lý gửi tin nhắn
+      async function handleSendMessage() {
+        const text = messageInput.value.trim();
+        if (!text) return;
+
+        const msgType = msgTypeSelector.value;
+        const msgPayload = {
+          message_id: 'msg_' + Date.now(),
+          sender: currentUser,
+          receiver: (msgType === 'broadcast') ? 'all' : (activePeer || 'peer_target'),
+          channel: activeChannel,
+          type: msgType,
+          content: text,
+          timestamp: new Date().toISOString().slice(0, 19)
+        };
+
+        // Render tức thì lên UI
+        appendMessage(msgPayload);
+        messageInput.value = '';
+        messageInput.focus();
+
+        // Gửi tới Backend (TV 5 API)
+        const endpoint = (msgType === 'broadcast') ? '/broadcast-peer/' : '/send-peer/';
+        try {
+          await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(msgPayload)
+          });
+        } catch (err) {
+          console.log('Tin nhắn gửi ở chế độ giao diện:', msgPayload);
+        }
+      }
+
+      sendBtn.addEventListener('click', handleSendMessage);
+      messageInput.addEventListener('keydown', function(e) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          handleSendMessage();
+        }
+      });
+
+      // 4. Quản lý Modal & Tabs Kênh
+      function setupModal(triggerBtnId, modalId) {
+        const trigger = document.getElementById(triggerBtnId);
+        const modal = document.getElementById(modalId);
+        if (!trigger || !modal) return;
+
+        trigger.addEventListener('click', () => modal.classList.add('active'));
+        modal.querySelectorAll('[data-close]').forEach(btn => {
+          btn.addEventListener('click', () => modal.classList.remove('active'));
+        });
+        modal.addEventListener('click', (e) => {
+          if (e.target === modal) modal.classList.remove('active');
+        });
+      }
+
+      setupModal('add-channel-btn', 'add-channel-modal');
+      setupModal('connect-peer-btn', 'connect-peer-modal');
+
+      // Chọn kênh
+      document.getElementById('channel-list').addEventListener('click', function(e) {
+        const item = e.target.closest('.list-item');
+        if (!item) return;
+
+        document.querySelectorAll('#channel-list .list-item').forEach(el => el.classList.remove('active'));
+        item.classList.add('active');
+
+        activeChannel = item.getAttribute('data-channel');
+        document.getElementById('current-channel-title').textContent = activeChannel;
+        document.getElementById('current-channel-icon').textContent = '#';
+        document.getElementById('current-channel-desc').textContent = `Kênh #${activeChannel} — Broadcast tin nhắn tới tất cả thành viên`;
+
+        // Ẩn badge khi đã đọc
+        const badge = item.querySelector('.unread-badge');
+        if (badge) badge.style.display = 'none';
+      });
+
+      // Đăng xuất
+      document.getElementById('logout-btn').addEventListener('click', async function() {
+        try {
+          await fetch('/logout', { method: 'POST' });
+        } catch (e) {}
+        sessionStorage.clear();
+        window.location.href = '/login.html';
+      });
+
+    })();
+  </script>
+
+  <!-- Script nâng cao của TV 7 (nếu có sau này) -->
+  <script src="/static/js/chat.js" defer></script>
+
+</body>
+</html>
