@@ -171,8 +171,9 @@ class Response():
             base_dir = BASE_DIR+"static/"
             self.headers['Content-Type']='image/{}'.format(sub_type)
         elif main_type == 'application':
-            base_dir = BASE_DIR+"apps/"
-            self.headers['Content-Type']='application/{}'.format(sub_type)
+            directory = "static/" if sub_type == "javascript" else "apps/"
+            base_dir = BASE_DIR + directory
+            self.headers["Content-Type"] = mime_type
         #
         #  TODO: process other mime_type
         #        application/xml       

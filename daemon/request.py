@@ -118,7 +118,6 @@ class Request():
         """Prepares the entire request with the given parameters."""
 
         # Prepare the request line from the request header
-        print("[Request] prepare request missg {}".format(request))
         self.method, self.path, self.version = self.extract_request_line(request)
         if self.path and '?' in self.path:
             self.path, _, self.query = self.path.partition('?')
@@ -138,7 +137,6 @@ class Request():
         self._raw_headers, self._raw_body = self.fetch_headers_body(request)
         self.headers = self.prepare_headers(self._raw_headers)
         self.body = self._raw_body
-        print("[Request] Parsed headers: {}".format(self.headers))
 
         #
         # @bksysnet Preapring the webapp hook with StreapRous instance
@@ -152,7 +150,6 @@ class Request():
         self.routes = routes if routes is not None else {}
         print("[Request] Routing METHOD {} path {}".format(self.method, self.path))
         self.hook = self.routes.get((self.method, self.path))
-        print("[Request] Hook has request {}".format(request))
             #
             # self.hook manipulation goes here
             # ...

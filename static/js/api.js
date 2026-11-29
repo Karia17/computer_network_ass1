@@ -12,6 +12,8 @@ const API_PATH = Object.freeze({
   mockLogout: '/logout/'
 });
 
+let expectedPeerId;
+
 class ApiError extends Error {
   constructor(message, status = 0) {
     super(message);
@@ -29,6 +31,9 @@ async function apiRequest(path, { method = 'GET', body, authorization, signal, t
   const headers = { Accept: 'application/json' };
   const options = { method, headers, signal: controller.signal, credentials: 'same-origin', cache: 'no-store' };
   if (authorization) headers.Authorization = authorization;
+  if (expectedPeerId && path !== API_PATH.login && window.TV7_USE_MOCK !== true) {
+    headers['X-Chat-Peer-ID'] = expectedPeerId;
+  }
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
     options.body = JSON.stringify(body);
@@ -90,6 +95,10 @@ function normalizeMessage(row) {
 }
 
 const API = {
+  expectPeer(peerId) {
+    expectedPeerId = peerId;
+  },
+
   async login(username, password) {
     if (username.includes(':')) throw new ApiError('Usernames cannot contain a colon.');
     const bytes = new TextEncoder().encode(`${username}:${password}`);
@@ -127,10 +136,11 @@ const API = {
   },
 
   async sendDirect(peer, content, signal) {
-    const body = { target_port: peer.port, content };
+    const body = { target_ip: peer.ip, target_port: peer.port, content };
     const data = await apiRequest(API_PATH.send, { method: 'POST', body, signal });
-    expectPayload(data?.status === 'sent' && textValue(data.msg_id), 'direct send');
-    return data.msg_id;
+    const id = data?.message_id ?? data?.msg_id;
+    expectPayload(data?.status === 'sent' && textValue(id), 'direct send');
+    return id;
   },
 
   async broadcast(channel, content, signal) {

@@ -150,7 +150,7 @@ function initChat(identity) {
         ? `Direct peer-to-peer chat with ${active.name}` : `${active.name} is offline.`;
     }
     if (active?.type === 'channel' && !isMock) {
-      byId('current-channel-desc').textContent = `Channel #${active.name} · Server broadcast membership is pending verification.`;
+      byId('current-channel-desc').textContent = `Channel #${active.name} · Broadcast requires verified membership.`;
     }
   }
 
@@ -184,11 +184,13 @@ function initChat(identity) {
       }
       syncControls();
       if (firstLoad) {
-        schedule(refreshLists, 5000);
         schedule(pollMessages, 2000, 0);
       }
     } catch (error) {
-      if (!ready) byId('user-status-text').textContent = 'Unavailable';
+      if (!signal.aborted) {
+        byId('user-status-text').textContent = 'Unavailable';
+        byId('user-status-dot').classList.add('offline');
+      }
       handleError(error, 'peer-status');
     } finally {
       refreshButton.disabled = false;
@@ -219,11 +221,11 @@ function initChat(identity) {
           unclassifiedIds.add(message.id);
           continue;
         }
-        seenIds.add(message.id);
         unclassifiedIds.delete(message.id);
         const { type, name } = target;
         if (type === 'direct' && message.sender !== identity.username && message.receiver !== identity.username) continue;
         if (type === 'channel' && !channels.some(row => row.channel === name)) continue;
+        seenIds.add(message.id);
         const list = conversations[type];
         if (!list.has(name)) list.set(name, { messages: [], unread: 0 });
         const conversation = list.get(name);
@@ -353,6 +355,8 @@ function initChat(identity) {
   });
   byId('current-user').textContent = identity.username;
   byId('user-avatar-badge').textContent = Array.from(identity.username)[0].toUpperCase();
+  API.expectPeer(identity.peerId);
   syncControls();
   refreshLists();
+  schedule(refreshLists, 5000);
 }
