@@ -498,5 +498,6 @@ def get_messages(headers, body):
         }, 400
 
 if __name__ == "__main__":
+    # Keep the Tracker on StreapRous port 8001 for peer traffic and API requests.
     app.prepare_address("0.0.0.0", 8001)
     app.run()

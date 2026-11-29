@@ -171,7 +171,7 @@ class HttpAdapter:
                 if isinstance(hook_res, (dict, list)):
                     body_bytes = json.dumps(
                         hook_res
-                    ).encode("utf-8")
+                    ).encode("utf-8") + b"\n"
 
                     resp.headers.setdefault(
                         "Content-Type",
@@ -299,7 +299,7 @@ class HttpAdapter:
                         else:
                             resp.headers[key] = value
                     if isinstance(hook_res, (dict,list)):
-                        body_bytes = json.dumps(hook_res).encode("utf-8")
+                        body_bytes = json.dumps(hook_res).encode("utf-8") + b"\n"
                         resp.headers.setdefault(
                             "Content-Type",
                             "application/json"
@@ -418,7 +418,7 @@ class HttpAdapter:
                         else:
                             resp.headers[key] = value
                     if isinstance(hook_res, (dict,list)):
-                        body_bytes = json.dumps(hook_res).encode("utf-8")
+                        body_bytes = json.dumps(hook_res).encode("utf-8") + b"\n"
                         resp.headers.setdefault(
                             "Content-Type",
                             "application/json"
@@ -450,7 +450,7 @@ class HttpAdapter:
             print(f"[HttpAdapter] Error executing async hook: {e}")
             response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             # Build response
-            #print("[HttpAdapter] Start **ASYNC** build_response with type {}".format(type(req)))
+            #print("[HttpAdapter] Start **ASYNC** build_response with type {}\n".format(type(req)))
         try:
         # Send all the response asynchronously
             writer.write(response)
