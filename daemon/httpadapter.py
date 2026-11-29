@@ -111,8 +111,61 @@ class HttpAdapter:
 
         try:
             # Keep the original socket receiving logic
-            msg = conn.recv(1024).decode("utf-8")
+            # Receive complete HTTP Headers
+            data = b""
 
+            while b"\r\n\r\n" not in data:
+                chunk = conn.recv(1024)
+
+                if not chunk:
+                    return
+
+                data += chunk
+
+                if len(data) > 65536 and b"\r\n\r\n" not in data:
+                    raise ValueError("HTTP Headers too large")
+
+            headers, body = data.split(b"\r\n\r\n", 1)
+
+            # Find Content-Length
+            content_length = 0
+            content_lengths = []
+
+            for line in headers.split(b"\r\n")[1:]:
+                name, separator, value = line.partition(b":")
+
+                if not separator:
+                    continue
+
+                if name.strip().lower() == b"transfer-encoding":
+                    raise ValueError("Transfer-Encoding is not supported")
+
+                if name.strip().lower() == b"content-length":
+                    content_lengths.append(int(value.strip()))
+
+            if content_lengths:
+                if len(set(content_lengths)) != 1:
+                    raise ValueError("Conflicting Content-Length")
+
+                content_length = content_lengths[0]
+
+            if content_length < 0 or content_length > 10485760:
+                raise ValueError("Invalid Content-Length")
+
+            # Receive complete HTTP Body
+            while len(body) < content_length:
+                chunk = conn.recv(1024)
+
+                if not chunk:
+                    conn.close()
+                    return
+
+                body += chunk
+
+            # Prepare Request
+            data = headers + b"\r\n\r\n" + body[:content_length]
+
+            msg = data.decode("utf-8")
             req.prepare(msg, routes)
 
             print(
@@ -243,26 +296,60 @@ class HttpAdapter:
         try:
         # Receive data using streaprous raw connection
             data = b""
-            
+
             while True:
                 chunk = run_conn_recv(raw_socket, conn_info)
+
                 if not chunk:
                     return
+
                 data += chunk
+
                 if b"\r\n\r\n" not in data:
+                    if len(data) > 65536:
+                        raise ValueError("HTTP Headers too large")
                     continue
+
                 headers, body = data.split(b"\r\n\r\n", 1)
+
+                if len(headers) > 65536:
+                    raise ValueError("HTTP Headers too large")
+
                 content_length = 0
+                content_lengths = []
+
                 for line in headers.split(b"\r\n")[1:]:
                     name, separator, value = line.partition(b":")
-                    if separator and name.strip().lower() == b"content-length":
-                        content_length = int(value.strip())
-                        if content_length < 0:
-                            raise ValueError("negative Content-Length")
+
+                    if not separator:
+                        continue
+
+                    if name.strip().lower() == b"transfer-encoding":
+                        raise ValueError(
+                            "Transfer-Encoding is not supported"
+                        )
+
+                    if name.strip().lower() == b"content-length":
+                        content_lengths.append(int(value.strip()))
+
+                if content_lengths:
+                    if len(set(content_lengths)) != 1:
+                        raise ValueError("Conflicting Content-Length")
+
+                    content_length = content_lengths[0]
+
+                if content_length < 0 or content_length > 10485760:
+                    raise ValueError("Invalid Content-Length")
+
                 if len(body) >= content_length:
+                    data = (
+                        headers
+                        + b"\r\n\r\n"
+                        + body[:content_length]
+                    )
                     break
-        
-        # Prepare request
+
+            # Prepare request
             msg = data.decode("utf-8")
             req.prepare(msg, routes)
         
@@ -372,9 +459,49 @@ class HttpAdapter:
         print("[HttpAdapter] Invoke handle_client_coroutine connection {})".format(addr))
 
         # TODO Handle the request asynchronously
-        msg = await reader.read(1024)
+        
+# Receive complete HTTP Headers
+        headers = await reader.readuntil(b"\r\n\r\n")
 
-        req.prepare(msg.decode("utf-8"), routes=self.routes)
+        if len(headers) > 65536:
+            raise ValueError("HTTP Headers too large")
+
+        # Find Content-Length
+        content_length = 0
+        content_lengths = []
+
+        for line in headers.split(b"\r\n")[1:]:
+            name, separator, value = line.partition(b":")
+
+            if not separator:
+                continue
+
+            if name.strip().lower() == b"transfer-encoding":
+                raise ValueError("Transfer-Encoding is not supported")
+
+            if name.strip().lower() == b"content-length":
+                content_lengths.append(int(value.strip()))
+
+        if content_lengths:
+            if len(set(content_lengths)) != 1:
+                raise ValueError("Conflicting Content-Length")
+
+            content_length = content_lengths[0]
+
+        if content_length < 0 or content_length > 10485760:
+            raise ValueError("Invalid Content-Length")
+
+        # Receive complete HTTP Body
+        body = await reader.readexactly(content_length)
+
+        # Prepare Request
+        msg = headers + body
+
+        req.prepare(
+            msg.decode("utf-8"),
+            routes=self.routes
+        )
+
 
         # Handle request hook
         try:
