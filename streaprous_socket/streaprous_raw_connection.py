@@ -836,8 +836,6 @@ def connect_raw(s: socket.socket, local_ip: str, remote_ip: str, remote_port: in
     with connections_lock:
         existing = connections.get(client_key)
         if existing is not None:
-            if existing.state == "ESTABLISHED":
-                return existing
             raise ConnectionError("A raw connection to this peer is already active")
 
     # For an outbound flow, SYN-ACK packets are addressed to the same local

@@ -8,12 +8,15 @@ import ipaddress
 
 from daemon.streaprous import StreapRous
 from daemon.request import Request
+from hybrid_chat import peer_api
 from hybrid_chat.peer_api import allocate_peer
 
 app = StreapRous()
 
 peer_list = {}                 # peer_id -> peer record
 peer_list_lock = threading.RLock()
+discovery_tokens = {}          # peer_id -> credential for the peer daemon
+logged_out_peer_ids = set()    # reject delayed registration requests after logout
 channels = {}                  # channel -> set of usernames
 channels_lock = threading.RLock()
 sessions = {}                  # session_id -> {username, peer_id}
@@ -46,7 +49,7 @@ def _username(data):
         raise ValueError("username must be a non-empty string")
     return name.strip()
 
-def _session_username(headers):
+def _session_token(headers):
     cookie_header = headers.get("cookie", "") #Vì headers là một đối tượng CaseInsensitiveDict, nên không cần kiểm tra kiểu dữ liệu nữa
     token = None
     for part in cookie_header.split(";"):
@@ -54,8 +57,10 @@ def _session_username(headers):
         if separator and key == "session_id":
             token = value
             break
-    if not token:
-        return None
+    return token
+
+def _session_username(headers):
+    token = _session_token(headers)
     with session_lock:
         session = sessions.get(token)
         if session is None:
@@ -89,18 +94,20 @@ def login(headers, body):
             "message": "Invalid username or password"
         }, 401, auth_headers
 
-    try:
-        peer_info = allocate_peer(username)
-    except (RuntimeError, OSError) as exc:
-        print(f"[Tracker] Peer allocation failed: {exc}")
-        return {
-            "status": "error",
-            "message": "Unable to initialize peer"
-        }, 503
-
-    token = secrets.token_urlsafe(24)
-
     with session_lock:
+        try:
+            peer_info = allocate_peer(username)
+            if isinstance(peer_info, tuple):
+                return peer_info
+        except (RuntimeError, OSError) as exc:
+            print(f"[Tracker] Peer allocation failed: {exc}")
+            return {
+                "status": "error",
+                "message": "Unable to initialize peer"
+            }, 503
+
+        token = secrets.token_urlsafe(24)
+
         sessions[token] = {
             "username": username,
             "peer_id": peer_info["peer_id"],
@@ -123,6 +130,43 @@ def login(headers, body):
         },
     )
 
+@app.route("/logout/", methods=["POST"])
+def logout(headers, body):
+    response_headers = {
+        "Set-Cookie": "session_id=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
+        "Cache-Control": "no-store",
+    }
+    with session_lock:
+        session = sessions.get(_session_token(headers))
+        if session is None:
+            return {"status": "error", "message": "Missing or invalid session cookie"}, 401, response_headers
+        username, peer_id = session["username"], session["peer_id"]
+        with peer_api._allocation_lock:
+            allocation = peer_api._allocated_peers.get(username)
+            if allocation and allocation["peer_id"] == peer_id:
+                process = peer_api._peer_processes.get(username)
+                if process is not None:
+                    if process.is_alive():
+                        process.terminate()
+                    process.join()
+                peer_api._peer_processes.pop(username, None)
+                del peer_api._allocated_peers[username]
+
+            with peer_list_lock:
+                peer_list.pop(peer_id, None)
+                discovery_tokens.pop(peer_id, None)
+                logged_out_peer_ids.add(peer_id)
+        for token, record in list(sessions.items()):
+            if record["peer_id"] == peer_id:
+                del sessions[token]
+        with channels_lock:
+            for channel, members in list(channels.items()):
+                members.discard(username)
+                if not members:
+                    del channels[channel]
+    return {"status": "success"}, 200, response_headers
+
+
 @app.route("/submit-info/", methods=["POST"])
 def submit_info(headers, body):
     try:
@@ -132,6 +176,9 @@ def submit_info(headers, body):
         ip = data.get("ip")
         port = data.get("port")
         username = _username(data)
+        discovery_token = headers.get("X-Peer-Token")
+        if discovery_token is not None and (not discovery_token.isascii() or len(discovery_token) < 32):
+            raise ValueError("Invalid peer discovery token")
 
         if not isinstance(peer_id, str) or not peer_id.strip():
             raise ValueError("peer_id must be a non-empty string")
@@ -159,7 +206,13 @@ def submit_info(headers, body):
             raise ValueError("Unknown username")
 
         with peer_list_lock:
+            if peer_id in logged_out_peer_ids:
+                return {"status": "error", "message": "Peer has logged out"}, 410
             existing_peer = peer_list.get(peer_id)
+            if peer_id in discovery_tokens and not secrets.compare_digest(
+                discovery_tokens[peer_id], discovery_token or ""
+            ):
+                return {"status": "error", "message": "Invalid peer discovery token"}, 403
 
             if existing_peer is not None:
                 if (
@@ -184,6 +237,8 @@ def submit_info(headers, body):
                         "message": "IP address and port are already in use"
                     }, 409
 
+            if discovery_token:
+                discovery_tokens[peer_id] = discovery_token
             peer_list[peer_id] = {
                 "peer_id": peer_id,
                 "ip": ip,
@@ -207,7 +262,13 @@ def submit_info(headers, body):
 
 @app.route("/get-list/", methods=["GET"])
 def get_list(headers, body):
-    if not _session_username(headers):
+    authenticated = _session_username(headers)
+    with peer_list_lock:
+        expected = discovery_tokens.get(headers.get("X-Peer-Id"))
+        supplied = headers.get("X-Peer-Token", "")
+        if expected and supplied.isascii() and secrets.compare_digest(expected, supplied):
+            authenticated = True
+    if not authenticated:
         return {
             "status": "error",
             "message": "Missing or invalid session cookie"
@@ -245,7 +306,9 @@ def add_list(headers, body):
         if not isinstance(channel, str) or not channel.strip():
             raise ValueError("channel must be a non-empty string")
         channel = channel.strip()
-        with channels_lock:
+        with session_lock, channels_lock:
+            if _session_username(headers) != username:
+                return {"status": "error", "message": "Missing or invalid session cookie"}, 401
             channels.setdefault(channel, set()).add(username)
         return {"status": "joined", "channel": channel}, 200
     except ValueError as exc:
