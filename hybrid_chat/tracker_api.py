@@ -67,6 +67,21 @@ def _session_username(headers):
             return None
         return session["username"]
 
+@app.route("/verify-session/", methods=["GET"])
+def verify_session(headers, body):
+    response_headers = {"Cache-Control": "no-store"}
+    with session_lock:
+        session = sessions.get(_session_token(headers))
+        if session is None:
+            return {
+                "status": "error",
+                "message": "Missing or invalid session cookie",
+            }, 401, response_headers
+        return {
+            "username": session["username"],
+            "peer_id": session["peer_id"],
+        }, 200, response_headers
+
 @app.route("/login/", methods=["POST"])
 def login(headers, body):
     auth_headers = {
@@ -176,7 +191,7 @@ def submit_info(headers, body):
         ip = data.get("ip")
         port = data.get("port")
         username = _username(data)
-        discovery_token = headers.get("X-Peer-Token")
+        discovery_token = headers.get("peer_token")
         if discovery_token is not None and (not discovery_token.isascii() or len(discovery_token) < 32):
             raise ValueError("Invalid peer discovery token")
 
@@ -264,8 +279,8 @@ def submit_info(headers, body):
 def get_list(headers, body):
     authenticated = _session_username(headers)
     with peer_list_lock:
-        expected = discovery_tokens.get(headers.get("X-Peer-Id"))
-        supplied = headers.get("X-Peer-Token", "")
+        expected = discovery_tokens.get(headers.get("peer_id"))
+        supplied = headers.get("peer_token", "")
         if expected and supplied.isascii() and secrets.compare_digest(expected, supplied):
             authenticated = True
     if not authenticated:

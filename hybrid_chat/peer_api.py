@@ -2,12 +2,13 @@ import ipaddress
 import json
 import multiprocessing
 import os
-import socket
 import secrets
+import socket
 import sys
 import threading
 import time
 import uuid
+from urllib.parse import urlsplit
 from concurrent.futures import ThreadPoolExecutor
 from start_backend import setup_rst_block
 import daemon.backend as daemon_backend
@@ -27,38 +28,52 @@ app = StreapRous()
 peer_list = {}               # peer_id -> discovery record and local contact status
 _departed_peer_ids = set()
 connected_peer_lock = threading.RLock()
-_accept_peer_thread = None
+peer_discovery_lock = threading.Lock()
 _peer_connect_locks = {}    # {connection_key: lock}
 _peer_connect_locks_guard = threading.Lock()
 message_queue = []
 message_queue_lock = threading.Lock()
 local_peer_info = {}
 raw_interface = None
-local_tracker_url = None
+_tracker_url = None
 _allocation_lock = threading.RLock()
 _allocated_peers = {}       # username -> peer info reserved by this Tracker process
 _peer_processes = {}        # username -> spawned peer process
 message_sequence = 0        # monotonically increasing outgoing peer message number
 message_sequence_lock = threading.Lock()
+DEFAULT_TRACKER_PORT = 8001
 
-
-def _configured_tracker_url():
-    url = local_tracker_url or os.environ.get("HYBRID_CHAT_TRACKER_URL")
-    if url:
-        return url
-    interface_name = os.environ.get("HYBRID_CHAT_INTERFACE") or None
-    return f"http://{get_interface_ip(interface_name)}:8001"
-
-
-def _parse_json(body):
-    if not isinstance(body, (str, bytes)):
-        return {"status": "error", "message": "[_parse_json] Request body must be JSON"}, 400
+def _configured_tracker_url(): #ok
+    global _tracker_url
+    url = ((_tracker_url or "").strip() or os.environ.get("HYBRID_CHAT_TRACKER_URL", "").strip())
+    if not url:
+        raise ValueError("[_configured_tracker_url] Tracker URL is not configured. Please set HYBRID_CHAT_TRACKER_URL.")
+    if any(ch.isspace() for ch in url):
+        raise ValueError("[_configured_tracker_url] Tracker URL contains invalid characters.")
+    parsed = urlsplit(url)
+    if parsed.scheme != "http":
+        raise ValueError("[_configured_tracker_url]Invalid tracker scheme or hostname.")
     try:
-        value = json.loads(body or "{}")
+        ip = ipaddress.IPv4Address(parsed.hostname)
     except ValueError as exc:
-        return {"status": "error", "message": f"[_parse_json] {exc}"}, 400
+        raise ValueError("[_configured_tracker_url]Invalid tracker IPv4 address.") from exc
+    if ip.is_unspecified or ip.is_multicast or ip.is_reserved:
+        raise ValueError("[_configured_tracker_url] Tracker URL must use a valid unicast destination address.")
+    if parsed.port != DEFAULT_TRACKER_PORT:
+        raise ValueError( f"[_configured_tracker_url] Tracker URL must specify a valid port : {DEFAULT_TRACKER_PORT}")
+    _tracker_url = f"http://{ip}:{parsed.port}"
+    return _tracker_url
+
+
+def _parse_json(body): #ok
+    if not isinstance(body, (str, bytes, bytearray)):
+        raise ValueError("[_parse_json] Request body must be JSON")
+    try:
+        value = json.loads(body)
+    except ValueError as exc:
+        raise ValueError(f"[_parse_json] {exc}")
     if not isinstance(value, dict):
-        return {"status": "error", "message": "[_parse_json] JSON body must be a JSON object"}, 400
+        raise ValueError("[_parse_json] JSON body must be a JSON object")
     return value
 
 
@@ -80,35 +95,37 @@ def _parse_response_head(head):
             return status_code, length
     return status_code, None
 
-def _get_per_peer_connect_lock(connection_key):
+def _get_per_peer_connect_lock(connection_key): #ok
     with _peer_connect_locks_guard:
         return _peer_connect_locks.setdefault(
             connection_key,
             threading.Lock()
         )
 
-def _raw_http_request(peer, method, path, payload=None, timeout=8.0, headers=None):
+def _raw_http_request(peer, method, path, payload=None, timeout=8.0, headers=None): #continue fix
     """Send one HTTP request through the project's StreapRous raw transport."""
-    if isinstance(peer, tuple):
-        return peer
     raw_socket = daemon_backend.raw_socket_server
     if raw_socket is None:
         return {"status": "error", "message": "[_raw_http_request] Peer raw server is not running"}, 503
     local_ip = local_peer_info.get("ip")
     if not local_ip:
-        return {"status": "error", "message": "[_raw_http_request] This daemon has no advertised local peer IP"}, 503
+        return {"status": "error", "message": "[_raw_http_request] This peer has no advertised local peer IP"}, 503
     local_port = local_peer_info.get("port")
-    if isinstance(local_port, bool) or not isinstance(local_port, int) or not 1 <= local_port <= 65535:
-        return {"status": "error", "message": "[_raw_http_request] This daemon has no valid peer listening port"}, 503
+    if not isinstance(local_port, int) or not 1 <= local_port <= 65535:
+        return {"status": "error", "message": "[_raw_http_request] This peer has no valid peer listening port"}, 503
 
     body = b"" if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
     header_lines = [
-        f"{method} {path} HTTP/1.1",
-        f"Host: {peer['ip']}:{peer['port']}",
-        "Content-Type: application/json; charset=utf-8",
-        f"Content-Length: {len(body)}",
-        "Connection: close",
+    f"{method} {path} HTTP/1.1",
+    f"Host: {peer['ip']}:{peer['port']}",
+    f"Content-Length: {len(body)}",
+    "Connection: close",
     ]
+
+    if payload is not None:
+        header_lines.append(
+            "Content-Type: application/json; charset=utf-8"
+        )
     
     for name, value in (headers or {}).items():
         if (not isinstance(name, str) or not isinstance(value, str)
@@ -173,38 +190,6 @@ def _raw_http_request(peer, method, path, payload=None, timeout=8.0, headers=Non
             # The HTTP adapter closes each raw connection after one request.
             close_connection(raw_socket, conn_info)
 
-
-def _request_peer_list(headers, data):
-    """Get the Tracker peer list from the request or the caller's session."""
-    peers = data.get("peer_list")
-    if peers is None:
-        cookies = {k: v for k, v in (headers or {}).items() if k.lower() == "cookie"}
-        peers, status = _raw_http_request(
-            _tracker_endpoint(_configured_tracker_url()), "GET", "/get-list/", headers=cookies
-        )
-        if status != 200:
-            raise RuntimeError(f"Tracker rejected the peer-list request (HTTP {status}): {peers}")
-    if isinstance(peers, dict):
-        peers = peers.values()
-    elif not isinstance(peers, list):
-        raise ValueError("Invalid peer list")
-    with connected_peer_lock:
-        records = {p["peer_id"]: p for p in peers if isinstance(p, dict)
-                   and isinstance(p.get("peer_id"), str) and p["peer_id"] not in _departed_peer_ids}
-        for key, record in records.items():
-            peer_list[key] = _discovery_record(record)
-        return records
-
-
-def _discovery_record(record):
-    previous = peer_list.get(record["peer_id"], {})
-    updated = dict(record)
-    updated["_contact"] = previous.get("_contact", False)
-    if updated["_contact"] and "channels" in previous:
-        updated.setdefault("channels", previous["channels"])
-    return updated
-
-
 def _sync_peer_list(records):
     """Apply an authoritative Tracker snapshot and release departed peers' connections."""
     online = {p["peer_id"]: p for p in records}
@@ -214,8 +199,13 @@ def _sync_peer_list(records):
         _departed_peer_ids.difference_update(online)
         for peer in departed:
             del peer_list[peer["peer_id"]]
-        for key, record in online.items():
-            peer_list[key] = _discovery_record(record)
+        for peer_id, record in online.items():
+            previous = peer_list.get(peer_id, {})
+            updated = dict(record)
+            updated["_contact"] = previous.get("_contact", False)
+            if updated["_contact"] and "channels" in previous:
+                updated.setdefault("channels", previous["channels"])
+            peer_list[peer_id] = updated
     for peer in departed:
         endpoint = (peer.get("ip"), peer.get("port"))
         if not isinstance(endpoint[0], str) or type(endpoint[1]) is not int:
@@ -232,54 +222,28 @@ def _sync_peer_list(records):
                     pass  # close_connection releases the transport state in its finally block.
 
 
-def _tracker_endpoint(tracker_url):
-    """Parse the project's plain-HTTP Tracker URL into a raw-peer endpoint."""
-    scheme, separator, address = tracker_url.partition("://")
-    if not separator or scheme.lower() != "http":
-        return {"status": "error", "message": "[_tracker_endpoint] Raw StreapRous transport supports Tracker URLs using http://\n"}, 400
-    authority = address.split("/", 1)[0]
-    if not authority or "@" in authority or authority.startswith("["):
-        return {"status": "error", "message": "[_tracker_endpoint] Tracker URL must contain an IPv4 address or hostname\n"}, 400
-    host_part, separator, port_part = authority.rpartition(":")
-    hostname = host_part if separator else authority
-    try:
-        port = int(port_part) if separator else 80
-    except ValueError:
-        return {"status": "error", "message": "[_tracker_endpoint] Tracker URL has an invalid port\n"}, 400
-    if not hostname or not 1 <= port <= 65535:
-        return {"status": "error", "message": "[_tracker_endpoint] Tracker URL has an invalid host or port\n"}, 400
-    try:
-        ip = socket.gethostbyname(hostname)
-    except OSError as exc:
-        return {"status": "error", "message": f"[_tracker_endpoint] Could not resolve Tracker host {hostname}: {exc}"}, 502
-    return {"ip": ip, "port": port}
+def _tracker_endpoint(): #ok
+    parsed = urlsplit(_configured_tracker_url())
+    return {
+        "ip": parsed.hostname,
+        "port": parsed.port
+    }
 
-def _validate_peer(data, peer_list): #check what condition should be deleted
+def _validate_peer(data): #ok
     target_user = data.get("target_user")
     target_user = target_user.strip() if isinstance(target_user, str) else ""
-    if not target_user:
-        return {"status": "error", "message": "[connect-peer] target_user must be a non-empty string\n"}, 400
-    if isinstance(peer_list, dict):
-        peers = peer_list.values()
-    else:
-        return {"status": "error", "message": "[connect-peer] peer_list must be a dict keyed by peer_id\n"}, 400
-    for peer in peers:
-        if not isinstance(peer, dict) or peer.get("username") != target_user:
-            continue
-        if not {"peer_id", "ip", "port"}.issubset(peer):
-            return {"status": "error", "message": "[connect-peer] Target peer record is missing required fields\n"}, 400
-        if not isinstance(peer["ip"], str) or not peer["ip"].strip():
-            return {"status": "error", "message": "[connect-peer] Target peer has an invalid IP address\n"}, 400
-        port = peer["port"]
-        if not isinstance(port, int) or not 1 <= port <= 65535:
-            return {"status": "error", "message": "[connect-peer] Target peer has an invalid port\n"}, 400
-        return dict(peer)
-    return {"status": "error", "message": f"[connect-peer] No peer found for target_user: {target_user}\n"}, 400
-
-
-def _find_peer_by_endpoint(endpoint, peer_list):
+    if not target_user or not isinstance(target_user, str):
+        raise ValueError("[_validate_peer] target_user must be a non-empty string") 
     for peer in peer_list.values():
-        peer_endpoint = (peer.get("ip"), peer.get("port"))
+        if peer.get("username") != target_user:
+            continue
+        return dict(peer)
+    raise ValueError(f"[connect-peer] No peer found for target_user: {target_user}")
+
+
+def _find_peer_by_endpoint(endpoint, peer_list): #ok
+    for peer in peer_list.values():
+        peer_endpoint = (peer["ip"], peer["port"])
         if peer_endpoint == endpoint:
             return dict(peer)
     return None
@@ -301,19 +265,7 @@ def monitor_accept_peer(): #continue fix
         time.sleep(0.2)
 
 
-def _ensure_accept_peer_listener():
-    """Start the passive-connection monitor once; backend.accept stays the listener."""
-    global _accept_peer_thread
-    with connected_peer_lock:
-        if _accept_peer_thread is None or not _accept_peer_thread.is_alive():
-            _accept_peer_thread = threading.Thread(
-                target=monitor_accept_peer,
-                name="peer-connection-monitor",
-                daemon=True, )
-            _accept_peer_thread.start()
-
-
-def register_with_tracker(tracker_url, peer_info, timeout=5, discovery_token=None):
+def register_with_tracker(peer_info, timeout=5, discovery_token=None):
     """Register this peer with the Tracker over StreapRous raw TCP."""
     required = ("peer_id", "ip", "port", "username")
     missing = [field for field in required if field not in peer_info]
@@ -322,8 +274,8 @@ def register_with_tracker(tracker_url, peer_info, timeout=5, discovery_token=Non
 
     try:
         result, status = _raw_http_request(
-            _tracker_endpoint(tracker_url), "POST", "/submit-info/", peer_info, timeout=timeout,
-            headers={"X-Peer-Token": discovery_token} if discovery_token else None,
+            _tracker_endpoint(), "POST", "/submit-info/", peer_info, timeout=timeout,
+            headers={"peer_token": discovery_token} if discovery_token else None,
         )
     except TimeoutError as exc:
         return {"status": "error", "message": f"[register_with_tracker] {exc}"}, 504
@@ -340,11 +292,11 @@ def register_with_tracker(tracker_url, peer_info, timeout=5, discovery_token=Non
     return {"status": "error", "message": "[register_with_tracker] Tracker rejected peer registration"}, status if 400 <= status < 600 else 502
 
 
-def _register_with_retry(tracker_url, peer_info):
+def _register_with_retry(peer_info):
     token = secrets.token_urlsafe(32)
     while True:
         try:
-            result = register_with_tracker(tracker_url, peer_info, discovery_token=token)
+            result = register_with_tracker(peer_info, discovery_token=token)
             if isinstance(result, tuple):
                 print(f"[_register_with_retry] Tracker registration failed: {result[0]['message']}. Retrying in 5s.")
                 time.sleep(5)
@@ -360,13 +312,14 @@ def _register_with_retry(tracker_url, peer_info):
     while True:
         try:
             records, status = _raw_http_request(
-                _tracker_endpoint(tracker_url), "GET", "/get-list/", headers=headers
+                _tracker_endpoint(), "GET", "/get-list/", headers=headers
             )
-            if status == 200 and isinstance(records, list):
-                _sync_peer_list(records)
-            elif status == 401:
-                _sync_peer_list([])
-                return
+            with peer_discovery_lock:
+                if status == 200 and isinstance(records, list):
+                    _sync_peer_list(records)
+                elif status == 401:
+                    _sync_peer_list([])
+                    return
         except (RuntimeError, ValueError, OSError) as exc:
             print(f"[_register_with_retry] Could not refresh peer list: {exc}")
         time.sleep(2)
@@ -456,27 +409,44 @@ def allocate_peer(username):
         _peer_processes[username] = process
         return dict(peer_info)
 
+#call get-list
+def _request_peer_list(headers): #ok
+    """Get the Tracker peer list from the request or the caller's session."""
+    cookies = {
+        k: v 
+        for k, v in (headers or {}).items() 
+        if k.lower() == "cookie"
+    }
+    with peer_discovery_lock:
+        peers, status = _raw_http_request( _tracker_endpoint(), "GET", "/get-list/", headers=cookies)
+        if status != 200:
+            return status
+        if not isinstance(peers, list):
+            return 502
+        _sync_peer_list(peers)
+    return status
+
 @app.route("/connect-peer/", methods=["POST"])
 def connect_peer(headers, body):
     """Connect to target_user using the supplied peer list or the Tracker."""
     try:
-        data = _parse_json(body)
-        if isinstance(data, tuple):
-            return data
         raw_socket = daemon_backend.raw_socket_server
         if raw_socket is None:
             return {"status": "error", "message": "[connect-peer] No raw socket created for this peer"}, 503
-        records = _request_peer_list(headers, data)
-        if isinstance(records, tuple):
-            return records
-        peer = _validate_peer(data, records)
-        if isinstance(peer, tuple):
-            return peer
+        
+        data = _parse_json(body)
+        request_status = _request_peer_list(headers)
+        if request_status != 200:
+            return {
+                "status": "error",
+                "message": f"[connect-peer] Failed to retrieve peer list"
+            }, request_status
+        peer = _validate_peer(data)
 
         local_ip = local_peer_info.get("ip")
         local_port = local_peer_info.get("port")
-        if not local_ip or type(local_port) is not int or not 1 <= local_port <= 65535:
-            return {"status": "error", "message": "[connect-peer] This daemon has no valid local peer address"}, 503
+        if not local_ip or not isinstance(local_port,int) or not 1 <= local_port <= 65535:
+           return {"status": "error", "message": "[connect-peer] This daemon has no valid local peer address"}, 503
         
         #Avoid self-connected
         if (peer["peer_id"] == local_peer_info.get("peer_id") 
@@ -564,9 +534,39 @@ def receive_message(headers, body):
 
 @app.route("/messages/", methods=["GET"])
 def get_messages(headers, body):
-    """Return a snapshot of messages for the UI; messages remain queued."""
+    """Return queued messages only to the owner of this peer."""
+    response_headers = {"Cache-Control": "no-store"}
+    invalid_session = {"status": "error", "message": "Missing or invalid session cookie"}
+    cookies = {key: value for key, value in headers.items() if key.lower() == "cookie"}
+    if not any(cookies.values()):
+        return invalid_session, 401, response_headers
+
+    try:
+        session, status = _raw_http_request(
+            _tracker_endpoint(), "GET", "/verify-session/", headers=cookies,
+        )
+    except (OSError, RuntimeError, ValueError):
+        session, status = None, 503
+
+    if status in (400, 401):
+        return invalid_session, 401, response_headers
+    if (
+        status != 200
+        or not isinstance(session, dict)
+        or not isinstance(session.get("username"), str)
+        or not session["username"]
+        or not isinstance(session.get("peer_id"), str)
+        or not session["peer_id"]
+    ):
+        return {"status": "error", "message": "Unable to verify session"}, 503, response_headers
+    if (
+        session["username"] != local_peer_info.get("username")
+        or session["peer_id"] != local_peer_info.get("peer_id")
+    ):
+        return {"status": "error", "message": "Session does not own this peer"}, 403, response_headers
+
     with message_queue_lock:
-        return {"messages": [dict(message) for message in message_queue]}
+        return {"messages": [dict(message) for message in message_queue]}, 200, response_headers
 
 
 def _new_message(channel, content, receiver, message_type):
@@ -705,10 +705,9 @@ def broadcast_peer(headers, body):
     except (RuntimeError, OSError) as exc:
         return {"status": "error", "message": f"[broadcast-peer] {exc}"}, 502
 
-
 def main(peer_info, interface_name=None, tracker_url=None):
     """Run an allocated peer on its shared HTTP and raw TCP port."""
-    global local_tracker_url, raw_interface
+    global _tracker_url, raw_interface
 
     if not isinstance(peer_info, dict):
         return {"status": "error", "message": "[main] peer_info must be a dictionary"}, 400
@@ -739,15 +738,33 @@ def main(peer_info, interface_name=None, tracker_url=None):
 
     local_peer_info.clear()
     local_peer_info.update(validated_peer_info)
-    local_tracker_url = tracker_url or _configured_tracker_url()
+    _tracker_url = tracker_url or _configured_tracker_url()
+    raw_interface = interface_name
+
+    setup_rst_block(validated_peer_info["ip"], port)
+    print("[main] Starting {username} as {peer_id} at {ip}:{port}".format(**validated_peer_info)) 
+    port = peer_info["port"]
+    if isinstance(port, bool) or not isinstance(port, int):
+        return {"status": "error", "message": "[main] port must be an integer"}, 400
+    if not 1 <= port <= 65535:
+        return {"status": "error", "message": "[main] port must be between 1 and 65535"}, 400
+    validated_peer_info["port"] = port
+
+    local_peer_info.clear()
+    local_peer_info.update(validated_peer_info)
+    _tracker_url = _tracker_url or _configured_tracker_url()
     raw_interface = interface_name
 
     setup_rst_block(validated_peer_info["ip"], port)
     print("[main] Starting {username} as {peer_id} at {ip}:{port}".format(**validated_peer_info))
     threading.Thread(
-        target=_register_with_retry, args=(local_tracker_url, validated_peer_info), daemon=True,
+        target=_register_with_retry, args=(validated_peer_info), daemon=True,
     ).start()
 
     app.prepare_address("0.0.0.0", port)
-    _ensure_accept_peer_listener()
+    threading.Thread(
+        target=monitor_accept_peer,
+        name="peer-connection-monitor",
+        daemon=True,
+    ).start()
     app.run()
