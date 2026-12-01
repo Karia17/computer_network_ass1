@@ -436,9 +436,16 @@ def channel_list(headers, body):
     return {"channels": joined}, 200
 
 
-if __name__ == "__main__":
-    from start_backend import setup_rst_block  # NEW
-    setup_rst_block("0.0.0.0", 8001)  # NEW
-    # Keep the Tracker on StreapRous port 8001 for peer traffic and API requests.
-    app.prepare_address("0.0.0.0", 8001)
-    app.run()
+def start_tracker(ip="0.0.0.0", port=8000):
+
+    from start_backend import (
+        setup_rst_block,
+        detect_interface
+    )
+
+    interface = detect_interface(ip)
+
+    setup_rst_block(ip, port)
+
+    app.prepare_address(ip, port)
+    app.run(interface=interface)

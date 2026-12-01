@@ -27,7 +27,7 @@ _tracker_url = None
 received_message_ids = set()  
 _allocation_lock = threading.RLock()
 _allocated_peers = {}       # username -> peer info reserved by this Tracker process
-DEFAULT_TRACKER_PORT = 8001
+DEFAULT_TRACKER_PORT = 8000
 
 def _configured_tracker_url(): #ok
     global _tracker_url
@@ -1025,7 +1025,7 @@ def allocate_peer(username, ip, port=9000): #ok
         module.discovery_tokens[peer_info["peer_id"]] = token
         return dict(peer_info), token
 
-def main(peer_info, interface_name=None, tracker_url=None, token=None): #ok
+def prepare_peer(peer_info, interface_name=None, tracker_url=None, token=None):
     """Run an allocated peer on its shared HTTP and raw TCP port."""
     global _tracker_url, raw_interface
     import re
@@ -1093,7 +1093,6 @@ def main(peer_info, interface_name=None, tracker_url=None, token=None): #ok
         raise
 
     # 7. Configure RST blocking
-    setup_rst_block(str(ip), port)
     setup_rst_block(str(ip), port + 10000)
 
     # 8. Initialize local peer state
@@ -1116,65 +1115,97 @@ def main(peer_info, interface_name=None, tracker_url=None, token=None): #ok
         # Monitor established connections
         threading.Thread(target=monitor_accept_peer, name="peer-connection-monitor", daemon=True,).start()
 
-    # 10. Start backend
+    # 10. Prepare backend configuration
     app.prepare_address(validated_peer_info["ip"], port)
-    app.run(on_ready=on_ready, interface=interface_name)
+    return app.routes, on_ready
 
-if __name__ == "__main__": 
-    import argparse
+def prepare_peer_backend(ip, port, interface_name):
+
+    import configparser
     import base64
     import urllib.request
-    from getpass import getpass
+    from pathlib import Path
 
-    # 1. Parse command-line arguments
-    parser = argparse.ArgumentParser(description="Start StreapRous Hybrid Chat Peer")
-    parser.add_argument("--interface", type=str, required=True, help="Network interface name")
-    parser.add_argument("--tracker-url", type=str, required=True, help="Tracker server URL")
-    parser.add_argument("--port", type=int, default=9000, help="Peer listening port (default: 9000)")
-    args = parser.parse_args()
-    interface_name = args.interface
-    tracker_url = args.tracker_url
-    port = args.port
+    global _tracker_url
 
-    # 2. Validate network interface
-    try:
-        socket.if_nametoindex(interface_name)
-    except OSError:
-        parser.error(f"Interface {interface_name} does not exist")
+    # 1. Read peer configuration
+    config = configparser.ConfigParser(
+        interpolation=None
+    )
 
-    # 3. Validate port
-    if not 1 <= port <= 65535:
-        parser.error("Port must be between 1 and 65535")
+    config_path = (
+        Path(__file__).resolve().parent.parent
+        / "config"
+        / "peer.conf"
+    )
 
-    # 4. Validate and normalize Tracker URL
+    if not config.read(config_path):
+        raise FileNotFoundError(config_path)
+
+    tracker_url = config["tracker"]["url"]
+
+    matched_peers = [
+        config[section]
+        for section in config.sections()
+        if section.startswith("peer")
+        and config[section].get("ip", ip) == ip
+        and config[section].getint("port", fallback=port) == port
+    ]
+
+    if len(matched_peers) != 1:
+        raise ValueError(
+            f"Peer configuration for {ip}:{port} not found or ambiguous"
+        )
+
+    peer = matched_peers[0]
+
+    username = peer["username"]
+    password = peer["password"]
+
+    # 2. Validate Tracker URL
     _tracker_url = tracker_url
+    tracker_url = _configured_tracker_url()
 
-    try:
-        tracker_url = _configured_tracker_url()
-    except ValueError as exc:
-        parser.error(str(exc))
+    # 3. Create Basic Authentication
+    credentials = base64.b64encode(
+        f"{username}:{password}".encode()
+    ).decode("ascii")
 
-    # 5. Get local IP address
-    ip = get_interface_ip(interface_name)
+    # 4. Send local endpoint to Tracker
+    payload = json.dumps({
+        "ip": ip,
+        "port": port
+    }).encode("utf-8")
 
-    # 6. Get user credentials
-    username = input("Username: ")
-    password = getpass("Password: ")
+    request = urllib.request.Request(
+        f"{tracker_url}/login/",
+        data=payload,
+        headers={
+            "Authorization": f"Basic {credentials}",
+            "Content-Type": "application/json"
+        },
+        method="POST"
+    )
 
-    # 7. Create Basic Authentication
-    credentials = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
-
-    # 8. Send local endpoint to Tracker
-    payload = json.dumps({"ip": ip, "port": port}).encode("utf-8")
-    request = urllib.request.Request(f"{tracker_url}/login/", data=payload, headers={
-            "Authorization": f"Basic {credentials}", "Content-Type": "application/json"}, method="POST")
-
-    # 9. Receive allocated peer information
-    with urllib.request.urlopen(request, timeout=15) as response:
+    # 5. Receive allocated peer information
+    with urllib.request.urlopen(
+        request, timeout=15
+    ) as response:
         result = json.loads(response.read())
-    peer_info = {"peer_id": result["peer_id"], "username": result["username"], "ip": result["ip"],
-        "port": result["port"]}
+
+    peer_info = {
+        "peer_id": result["peer_id"],
+        "username": result["username"],
+        "ip": result["ip"],
+        "port": result["port"]
+    }
+
     token = result["peer_token"]
 
-    # 10. Start Peer daemon
-    main(peer_info, interface_name=interface_name, tracker_url=tracker_url, token=token)
+    # 6. Prepare peer without starting server
+    return prepare_peer(
+        peer_info,
+        interface_name=interface_name,
+        tracker_url=tracker_url,
+        token=token
+    )
