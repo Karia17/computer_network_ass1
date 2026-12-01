@@ -135,6 +135,10 @@ body {
   display: inline-block;
 }
 
+.status-dot.offline {
+  background-color: var(--text-muted);
+}
+
 .logout-btn {
   background: none;
   border: 1px solid var(--border-color);
@@ -657,6 +661,25 @@ body {
   font-size: 13px;
   margin-bottom: 18px;
   display: none;
+}
+
+.error-banner.visible {
+  display: block;
+}
+
+.mock-mode,
+.chat-status {
+  margin: 8px 16px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: #e0f2fe;
+  color: #0c4a6e;
+  font-size: 13px;
+}
+
+.mock-mode {
+  background: #fef3c7;
+  color: #78350f;
 }
 
 /* Custom Scrollbar */

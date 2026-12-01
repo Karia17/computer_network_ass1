@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>StreApRous Hybrid Chat — Channels & Direct Messages</title>
   <link rel="stylesheet" href="/static/css/chat.css">
+  <script defer src="/static/js/api.js"></script>
+  <script defer src="/static/js/chat.js"></script>
+  <script defer src="/static/js/app.js"></script>
 </head>
 <body>
 
@@ -23,8 +26,8 @@
               <span id="current-user">User</span>
             </h3>
             <p class="user-status-line">
-              <span class="status-dot"></span>
-              <span class="status-text">Online</span>
+              <span id="user-status-dot" class="status-dot offline"></span>
+              <span id="user-status-text" class="status-text">Checking session…</span>
               <!-- Hidden field to preserve current-port ID for backward compatibility -->
               <span id="current-port" style="display: none;">0</span>
             </p>
@@ -44,29 +47,7 @@
               <span>+ Create Channel</span>
             </button>
           </div>
-          <ul id="channel-list" class="item-list">
-            <li class="list-item active" data-type="channel" data-target="general">
-              <div class="item-left">
-                <span class="item-icon">#</span>
-                <span class="item-name">general</span>
-              </div>
-              <span class="unread-badge" style="display: none;">0</span>
-            </li>
-            <li class="list-item" data-type="channel" data-target="dev-team">
-              <div class="item-left">
-                <span class="item-icon">#</span>
-                <span class="item-name">dev-team</span>
-              </div>
-              <span class="unread-badge">2</span>
-            </li>
-            <li class="list-item" data-type="channel" data-target="announcements">
-              <div class="item-left">
-                <span class="item-icon">#</span>
-                <span class="item-name">announcements</span>
-              </div>
-              <span class="unread-badge" style="display: none;">0</span>
-            </li>
-          </ul>
+          <ul id="channel-list" class="item-list"></ul>
         </div>
 
         <!-- Section 2: Chat (Direct Messages / P2P Chat — No +Add Chat button) -->
@@ -76,23 +57,7 @@
             <!-- Hidden button to safeguard TV 7 getElementById('connect-peer-btn') references without displaying in UI -->
             <button id="connect-peer-btn" style="display: none;" aria-hidden="true"></button>
           </div>
-          <ul id="peer-list" class="item-list">
-            <!-- Active peers populated from Tracker via /get-list/ -->
-            <li class="list-item" data-type="direct" data-target="Alice" data-peer-id="peer_001" data-username="Alice">
-              <div class="item-left">
-                <span class="status-dot"></span>
-                <span class="item-name">Alice</span>
-              </div>
-              <span class="unread-badge" style="display: none;">0</span>
-            </li>
-            <li class="list-item" data-type="direct" data-target="Bob" data-peer-id="peer_002" data-username="Bob">
-              <div class="item-left">
-                <span class="status-dot"></span>
-                <span class="item-name">Bob</span>
-              </div>
-              <span class="unread-badge" style="display: none;">0</span>
-            </li>
-          </ul>
+          <ul id="peer-list" class="item-list"></ul>
         </div>
 
       </div>
@@ -107,10 +72,10 @@
       <header class="chat-header">
         <div class="chat-header-info">
           <h2>
-            <span id="current-channel-icon">#</span>
-            <span id="current-channel-title">general</span>
+            <span id="current-channel-icon"></span>
+            <span id="current-channel-title">Chat</span>
           </h2>
-          <p id="current-channel-desc">Public channel — Broadcast messages to all connected peers</p>
+          <p id="current-channel-desc">Choose a channel or peer.</p>
         </div>
         <div class="chat-header-actions">
           <button id="refresh-peers-btn" class="header-btn" title="Refresh peer list from server">
@@ -118,6 +83,11 @@
           </button>
         </div>
       </header>
+
+      <p id="mock-mode" class="mock-mode" hidden></p>
+      <p id="chat-status" class="chat-status" role="status" hidden></p>
+      <p id="peer-status" class="chat-status" role="status" hidden></p>
+      <p id="poll-status" class="chat-status" role="status" hidden></p>
 
       <!-- Scrollable Message Window -->
       <div id="message-container" class="message-container">
@@ -160,6 +130,7 @@
         <button class="close-modal-btn" data-close="add-channel-modal">&times;</button>
       </div>
       <form id="add-channel-form">
+        <p id="join-channel-error" class="chat-status" role="alert" hidden></p>
         <div class="form-group">
           <label for="new-channel-name">Channel Name:</label>
           <input 
@@ -197,8 +168,8 @@
             placeholder="e.g. Charlie, David..." 
           >
         </div>
-        <input type="hidden" id="peer-ip-input" value="127.0.0.1">
-        <input type="hidden" id="peer-port-input" value="9000">
+        <input type="hidden" id="peer-ip-input" value="">
+        <input type="hidden" id="peer-port-input" value="">
         <div class="modal-actions">
           <button type="button" class="btn-secondary" data-close="connect-peer-modal">Cancel</button>
           <button type="submit" class="btn-primary">Start Chat</button>
@@ -206,327 +177,6 @@
       </form>
     </div>
   </div>
-
-  <!-- ======================================================================
-       BUILT-IN INTERACTION SCRIPT (Ready for TV 7 API logic binding)
-       ====================================================================== -->
-  <script>
-    (function() {
-      // 1. Initialize user state
-      const currentUser = sessionStorage.getItem('current_user') || 'Me';
-      document.getElementById('current-user').textContent = currentUser;
-      document.getElementById('user-avatar-badge').textContent = currentUser.charAt(0).toUpperCase();
-
-      // Active view state (Channel vs Direct Chat)
-      let currentMode = 'channel';  // 'channel' or 'direct'
-      let currentTarget = 'general'; // Channel name or Peer username
-
-      // Mock message store categorized by Channel and Peer
-      const messageStore = [
-        // Messages in general channel
-        {
-          message_id: 'msg_001',
-          sender: 'Alice',
-          receiver: 'all',
-          channel: 'general',
-          type: 'broadcast',
-          content: 'Hello everyone! Welcome to the StreApRous Chat application.',
-          timestamp: '2026-11-28T10:00:00'
-        },
-        {
-          message_id: 'msg_002',
-          sender: 'Bob',
-          receiver: 'all',
-          channel: 'general',
-          type: 'broadcast',
-          content: 'HTTP session cookies and non-blocking sockets are functioning smoothly.',
-          timestamp: '2026-11-28T10:05:15'
-        },
-        // Direct messages with Alice
-        {
-          message_id: 'msg_003',
-          sender: 'Alice',
-          receiver: currentUser,
-          channel: 'direct',
-          type: 'direct',
-          content: 'Hi there! This is a direct peer-to-peer chat session between us.',
-          timestamp: '2026-11-28T10:10:00'
-        },
-        // Direct messages with Bob
-        {
-          message_id: 'msg_004',
-          sender: 'Bob',
-          receiver: currentUser,
-          channel: 'direct',
-          type: 'direct',
-          content: 'Have you verified the channel management flow?',
-          timestamp: '2026-11-28T10:12:30'
-        }
-      ];
-
-      const messageContainer = document.getElementById('message-container');
-      const messageInput = document.getElementById('message-input');
-      const sendBtn = document.getElementById('send-btn');
-      const msgTypeSelector = document.getElementById('msg-type-selector');
-
-      // Auto-scroll to bottom
-      function scrollToBottom() {
-        messageContainer.scrollTop = messageContainer.scrollHeight;
-      }
-
-      function escapeHtml(text) {
-        const div = document.createElement('div');
-        div.textContent = text || '';
-        return div.innerHTML;
-      }
-
-      // 2. Render messages matching the active Channel or Direct conversation
-      function renderActiveMessages() {
-        messageContainer.innerHTML = '';
-
-        const filteredMessages = messageStore.filter(msg => {
-          if (currentMode === 'channel') {
-            return msg.type === 'broadcast' && msg.channel === currentTarget;
-          } else {
-            // Direct chat between currentUser and target peer
-            return msg.type === 'direct' && (
-              (msg.sender === currentTarget && msg.receiver === currentUser) ||
-              (msg.sender === currentUser && msg.receiver === currentTarget)
-            );
-          }
-        });
-
-        if (filteredMessages.length === 0) {
-          const emptyDiv = document.createElement('div');
-          emptyDiv.className = 'empty-chat-hint';
-          emptyDiv.innerHTML = `
-            <div style="text-align: center; color: var(--text-muted); margin: auto; padding: 40px 0;">
-              <p style="font-size: 15px; font-weight: 500;">No messages in this conversation yet.</p>
-              <p style="font-size: 13px; margin-top: 6px;">Send a message to start the conversation!</p>
-            </div>
-          `;
-          messageContainer.appendChild(emptyDiv);
-          return;
-        }
-
-        filteredMessages.forEach(msg => {
-          appendMessageToDOM(msg);
-        });
-
-        scrollToBottom();
-      }
-
-      // 3. Append a single message to DOM (conforming to TV 7 contract)
-      function appendMessageToDOM(msg) {
-        const isMine = (msg.sender === currentUser);
-        const wrapper = document.createElement('div');
-        wrapper.className = `msg-wrapper ${isMine ? 'msg-mine' : 'msg-peer'}`;
-        wrapper.setAttribute('data-msg-id', msg.message_id || 'msg_' + Date.now());
-
-        const timeStr = msg.timestamp ? msg.timestamp.split('T')[1]?.slice(0, 8) || msg.timestamp : new Date().toLocaleTimeString();
-        const typeClass = msg.type === 'direct' ? 'direct' : 'broadcast';
-        const typeLabel = msg.type === 'direct' ? 'Direct' : 'Broadcast';
-
-        wrapper.innerHTML = `
-          <div class="msg-meta">
-            ${isMine ? '' : `<span class="msg-sender">${escapeHtml(msg.sender)}</span>`}
-            <span class="msg-type-badge ${typeClass}">${typeLabel}</span>
-            <span class="msg-time">${escapeHtml(timeStr)}</span>
-            ${isMine ? `<span class="msg-sender">You</span>` : ''}
-          </div>
-          <!-- IMMUTABLE: No edit/delete buttons. Contains class msg-text as required by TV 7 -->
-          <div class="msg-bubble ${isMine ? 'msg-mine' : 'msg-peer'}">
-            <div class="msg-text">${escapeHtml(msg.content)}</div>
-          </div>
-        `;
-
-        messageContainer.appendChild(wrapper);
-        scrollToBottom();
-      }
-
-      // 4. Handle sending messages
-      async function handleSendMessage() {
-        const text = messageInput.value.trim();
-        if (!text) return;
-
-        const isDirect = (currentMode === 'direct');
-        const msgType = isDirect ? 'direct' : 'broadcast';
-        const receiver = isDirect ? currentTarget : 'all';
-        const channel = isDirect ? 'direct' : currentTarget;
-
-        const newMsg = {
-          message_id: 'msg_' + Date.now(),
-          sender: currentUser,
-          receiver: receiver,
-          channel: channel,
-          type: msgType,
-          content: text,
-          timestamp: new Date().toISOString()
-        };
-
-        // Add to store
-        messageStore.push(newMsg);
-
-        // Immediate render
-        const emptyHint = messageContainer.querySelector('.empty-chat-hint');
-        if (emptyHint) emptyHint.remove();
-        appendMessageToDOM(newMsg);
-
-        messageInput.value = '';
-        messageInput.focus();
-
-        // Send to Backend (TV 5 API)
-        const endpoint = (msgType === 'broadcast') ? '/broadcast-peer/' : '/send-peer/';
-        try {
-          await fetch(endpoint, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(newMsg)
-          });
-        } catch (err) {
-          console.log('Message sent in UI preview mode:', newMsg);
-        }
-      }
-
-      sendBtn.addEventListener('click', handleSendMessage);
-      messageInput.addEventListener('keydown', function(e) {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          handleSendMessage();
-        }
-      });
-
-      // 5. Channel selection event listener
-      document.getElementById('channel-list').addEventListener('click', function(e) {
-        const item = e.target.closest('.list-item');
-        if (!item) return;
-
-        // Deactivate all channels and peers
-        document.querySelectorAll('.item-list .list-item').forEach(el => el.classList.remove('active'));
-        item.classList.add('active');
-
-        currentMode = 'channel';
-        currentTarget = item.getAttribute('data-target') || 'general';
-
-        // Update Header
-        document.getElementById('current-channel-icon').textContent = '#';
-        document.getElementById('current-channel-title').textContent = currentTarget;
-        document.getElementById('current-channel-desc').textContent = `Channel #${currentTarget} — Public discussion for all members`;
-
-        // Sync selector
-        msgTypeSelector.value = 'broadcast';
-
-        // Hide unread badge if present
-        const badge = item.querySelector('.unread-badge');
-        if (badge) badge.style.display = 'none';
-
-        renderActiveMessages();
-      });
-
-      // 6. Direct Chat selection event listener
-      document.getElementById('peer-list').addEventListener('click', function(e) {
-        const item = e.target.closest('.list-item');
-        if (!item) return;
-
-        // Deactivate all channels and peers
-        document.querySelectorAll('.item-list .list-item').forEach(el => el.classList.remove('active'));
-        item.classList.add('active');
-
-        currentMode = 'direct';
-        currentTarget = item.getAttribute('data-target') || item.getAttribute('data-username') || 'User';
-
-        // Update Header
-        document.getElementById('current-channel-icon').textContent = '@';
-        document.getElementById('current-channel-title').textContent = currentTarget;
-        document.getElementById('current-channel-desc').textContent = `Direct peer-to-peer chat with ${currentTarget}`;
-
-        // Sync selector
-        msgTypeSelector.value = 'direct';
-
-        // Hide unread badge if present
-        const badge = item.querySelector('.unread-badge');
-        if (badge) badge.style.display = 'none';
-
-        renderActiveMessages();
-      });
-
-      // 7. Synchronize when user manually changes message scope selector
-      msgTypeSelector.addEventListener('change', function() {
-        if (this.value === 'direct' && currentMode === 'channel') {
-          const firstPeer = document.querySelector('#peer-list .list-item');
-          if (firstPeer) firstPeer.click();
-        } else if (this.value === 'broadcast' && currentMode === 'direct') {
-          const firstChannel = document.querySelector('#channel-list .list-item');
-          if (firstChannel) firstChannel.click();
-        }
-      });
-
-      // 8. Modal Management
-      function setupModal(triggerBtnId, modalId) {
-        const trigger = document.getElementById(triggerBtnId);
-        const modal = document.getElementById(modalId);
-        if (!trigger || !modal) return;
-
-        trigger.addEventListener('click', () => modal.classList.add('active'));
-        modal.querySelectorAll('[data-close]').forEach(btn => {
-          btn.addEventListener('click', () => modal.classList.remove('active'));
-        });
-        modal.addEventListener('click', (e) => {
-          if (e.target === modal) modal.classList.remove('active');
-        });
-      }
-
-      setupModal('add-channel-btn', 'add-channel-modal');
-
-      // Create new channel
-      document.getElementById('add-channel-form').addEventListener('submit', function(e) {
-        e.preventDefault();
-        const input = document.getElementById('new-channel-name');
-        const channelName = input.value.trim().toLowerCase().replace(/\s+/g, '-');
-        if (!channelName) return;
-
-        // Add to UI
-        const channelList = document.getElementById('channel-list');
-        const li = document.createElement('li');
-        li.className = 'list-item';
-        li.setAttribute('data-type', 'channel');
-        li.setAttribute('data-target', channelName);
-        li.innerHTML = `
-          <div class="item-left">
-            <span class="item-icon">#</span>
-            <span class="item-name">${escapeHtml(channelName)}</span>
-          </div>
-          <span class="unread-badge" style="display: none;">0</span>
-        `;
-        channelList.appendChild(li);
-
-        input.value = '';
-        document.getElementById('add-channel-modal').classList.remove('active');
-        li.click(); // Automatically switch to the newly created channel
-      });
-
-      // 9. Sign Out Button (Reliable redirection to login.html)
-      document.getElementById('logout-btn').addEventListener('click', async function(e) {
-        e.preventDefault();
-        try {
-          await fetch('/logout', { method: 'POST' });
-        } catch (err) {
-          console.warn('Logout API error:', err);
-        }
-        sessionStorage.clear();
-        localStorage.clear();
-        // Redirect back to login page
-        window.location.href = 'login.html';
-      });
-
-      // Initial render
-      renderActiveMessages();
-
-    })();
-  </script>
-
-  <!-- External JS script by TV 7 (if added later) -->
-  <script src="/static/js/chat.js" defer></script>
 
 </body>
 </html>

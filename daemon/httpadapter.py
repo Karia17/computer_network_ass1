@@ -422,7 +422,7 @@ class HttpAdapter:
             # Send response using streaprous raw connection
             response = response if isinstance(response, bytes) else response.encode("utf-8")
             if response:
-                print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
+                print(f"[HttpAdapter] HTTP response sent ({len(response)} bytes)")
                 #
                 # TODO run_conn_send packet
                 # run_conn_send(..)
