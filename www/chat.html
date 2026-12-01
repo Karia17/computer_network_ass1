@@ -382,7 +382,7 @@
       // Đăng xuất
       document.getElementById('logout-btn').addEventListener('click', async function() {
         try {
-          await fetch('/logout', { method: 'POST' });
+          await fetch('/logout/', { method: 'POST' });
         } catch (e) {}
         sessionStorage.clear();
         window.location.href = '/login.html';

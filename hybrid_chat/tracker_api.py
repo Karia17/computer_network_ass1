@@ -12,7 +12,7 @@ from hybrid_chat import peer_api
 from hybrid_chat.peer_api import allocate_peer
 
 app = StreapRous()
-
+PEER_TIMEOUT = 30  # seconds
 peer_list = {}                 # peer_id -> peer record
 peer_list_lock = threading.RLock()
 discovery_tokens = {}          # peer_id -> credential for the peer daemon
@@ -109,32 +109,48 @@ def login(headers, body):
             "message": "Invalid username or password"
         }, 401, auth_headers
 
+    try:
+        data = _json_body(body)
+
+        ip = str(ipaddress.IPv4Address(data.get("ip", "")))
+        port = data.get("port", 9000)
+
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("Invalid peer port")
+
+    except ValueError as exc:
+        return {
+            "status": "error",
+            "message": str(exc)
+        }, 400
+
     with session_lock:
         try:
-            peer_info = allocate_peer(username)
-            if isinstance(peer_info, tuple):
-                return peer_info
-        except (RuntimeError, OSError) as exc:
+            peer_info, discovery_token = allocate_peer(
+                username, ip, port
+            )
+        except (RuntimeError, OSError, ValueError) as exc:
             print(f"[Tracker] Peer allocation failed: {exc}")
             return {
                 "status": "error",
-                "message": "Unable to initialize peer"
+                "message": "Unable to allocate peer"
             }, 503
 
+        peer_id = peer_info["peer_id"]
         token = secrets.token_urlsafe(24)
 
         sessions[token] = {
             "username": username,
-            "peer_id": peer_info["peer_id"],
+            "peer_id": peer_id,
         }
-
     return (
         {
             "status": "success",
             "username": username,
-            "peer_id": peer_info["peer_id"],
+            "peer_id": peer_id,
             "ip": peer_info["ip"],
-            "port": peer_info["port"]
+            "port": peer_info["port"],
+            "peer_token": discovery_token
         },
         200,
         {
@@ -144,6 +160,28 @@ def login(headers, body):
             "Cache-Control": "no-store"
         },
     )
+
+def remove_peer(username, peer_id):
+    """Remove a peer and its associated Tracker records."""
+    with session_lock, peer_api._allocation_lock:
+        allocation = peer_api._allocated_peers.get(username)
+        if allocation and allocation["peer_id"] == peer_id:
+            peer_api._allocated_peers.pop(username, None)
+            with channels_lock:
+                for channel, members in list(channels.items()):
+                    members.discard(username)
+
+                    if not members:
+                        del channels[channel]
+
+        with peer_list_lock:
+            peer_list.pop(peer_id, None)
+            discovery_tokens.pop(peer_id, None)
+            logged_out_peer_ids.add(peer_id)
+
+        for token, record in list(sessions.items()):
+            if record["peer_id"] == peer_id:
+                del sessions[token]      
 
 @app.route("/logout/", methods=["POST"])
 def logout(headers, body):
@@ -156,29 +194,7 @@ def logout(headers, body):
         if session is None:
             return {"status": "error", "message": "Missing or invalid session cookie"}, 401, response_headers
         username, peer_id = session["username"], session["peer_id"]
-        with peer_api._allocation_lock:
-            allocation = peer_api._allocated_peers.get(username)
-            if allocation and allocation["peer_id"] == peer_id:
-                process = peer_api._peer_processes.get(username)
-                if process is not None:
-                    if process.is_alive():
-                        process.terminate()
-                    process.join()
-                peer_api._peer_processes.pop(username, None)
-                del peer_api._allocated_peers[username]
-
-            with peer_list_lock:
-                peer_list.pop(peer_id, None)
-                discovery_tokens.pop(peer_id, None)
-                logged_out_peer_ids.add(peer_id)
-        for token, record in list(sessions.items()):
-            if record["peer_id"] == peer_id:
-                del sessions[token]
-        with channels_lock:
-            for channel, members in list(channels.items()):
-                members.discard(username)
-                if not members:
-                    del channels[channel]
+        remove_peer(username, peer_id)
     return {"status": "success"}, 200, response_headers
 
 
@@ -220,33 +236,27 @@ def submit_info(headers, body):
         if username not in ACCOUNTS:
             raise ValueError("Unknown username")
 
-        with peer_list_lock:
+        with peer_api._allocation_lock, peer_list_lock:
             if peer_id in logged_out_peer_ids:
                 return {"status": "error", "message": "Peer has logged out"}, 410
-            existing_peer = peer_list.get(peer_id)
-            if peer_id in discovery_tokens and not secrets.compare_digest(
-                discovery_tokens[peer_id], discovery_token or ""
-            ):
+            
+            if peer_id not in discovery_tokens or not secrets.compare_digest(
+                discovery_tokens[peer_id], discovery_token or ""):
                 return {"status": "error", "message": "Invalid peer discovery token"}, 403
+            allocated = peer_api._allocated_peers.get(username)
 
+            if (allocated is None or allocated["peer_id"] != peer_id or allocated["ip"] != ip or allocated["port"] != port):
+                return { "status": "error", "message": "Peer information does not match allocation" }, 403
+
+            existing_peer = peer_list.get(peer_id)
             if existing_peer is not None:
-                if (
-                    existing_peer["username"] != username
-                    or existing_peer["ip"] != ip
-                    or existing_peer["port"] != port
-                ):
-                    return {
-                        "status": "error",
-                        "message": "Peer ID already exists with different information"
-                    }, 409
+                if (existing_peer["username"] != username or existing_peer["ip"] != ip
+                    or existing_peer["port"] != port):
+                    return {"status": "error", "message": "Peer ID already exists with different information"}, 409
 
             for other_id, peer in peer_list.items():
                 if (
-                    other_id != peer_id
-                    and peer["ip"] == ip
-                    and peer["port"] == port
-                    and peer["status"] == "online"
-                ):
+                    other_id != peer_id and peer["ip"] == ip and peer["port"] == port and peer["status"] == "online"):
                     return {
                         "status": "error",
                         "message": "IP address and port are already in use"
@@ -265,7 +275,7 @@ def submit_info(headers, body):
 
         return {
             "status": "registered",
-            "message": "Peer đã đăng ký thành công"
+            "message": "Peer successfully registered with the Tracker"
         }, 200
 
     except ValueError as exc:
@@ -277,26 +287,61 @@ def submit_info(headers, body):
 
 @app.route("/get-list/", methods=["GET"])
 def get_list(headers, body):
-    authenticated = _session_username(headers)
-    with peer_list_lock:
-        expected = discovery_tokens.get(headers.get("peer_id"))
+
+    with session_lock, peer_api._allocation_lock, peer_list_lock:
+
+        # 1. Remove inactive peers
+        now = time.time()
+
+        for peer_id, peer in list(peer_list.items()):
+            if now - peer["last_seen"] >= PEER_TIMEOUT:
+                remove_peer(peer["username"], peer_id)
+                print(f"[Tracker] Peer timed out: {peer['username']}")
+
+        # 2. Authenticate browser session
+        authenticated = _session_username(headers)
+
+        # 3. Authenticate peer and update heartbeat
+        peer_id = headers.get("peer_id")
+        expected = discovery_tokens.get(peer_id)
         supplied = headers.get("peer_token", "")
-        if expected and supplied.isascii() and secrets.compare_digest(expected, supplied):
+
+        if (
+            expected
+            and supplied.isascii()
+            and secrets.compare_digest(expected, supplied)
+            and peer_id in peer_list
+        ):
             authenticated = True
-    if not authenticated:
-        return {
-            "status": "error",
-            "message": "Missing or invalid session cookie"
-        }, 401, {
-            "WWW-Authenticate": 'Basic realm="StreapRous"',
-            "Cache-Control": "no-store"
-        }
-    with peer_list_lock:
-        return [
-            {"peer_id": peer["peer_id"], "username": peer["username"], "ip": peer["ip"], "port": peer["port"], "status": peer["status"]}
-            for peer in peer_list.values()
-            if peer.get("status") == "online"
-        ], 200
+            peer_list[peer_id]["last_seen"] = time.time()
+
+        # 4. Reject unauthorized requests
+        if not authenticated:
+            return {
+                "status": "error",
+                "message": "Missing or invalid credentials"
+            }, 401, {
+                "WWW-Authenticate": 'Basic realm="StreapRous"',
+                "Cache-Control": "no-store"
+            }
+
+        # 5. Return online peers
+        with channels_lock:
+            return [{
+                "peer_id": peer["peer_id"],
+                "username": peer["username"],
+                "ip": peer["ip"],
+                "port": peer["port"],
+                "status": peer["status"],
+                "channels": [
+                    name
+                    for name, members in channels.items()
+                    if peer["username"] in members
+                ],
+            }
+                for peer in peer_list.values()
+                if peer.get("status") == "online"
+            ], 200
 
 
 @app.route("/add-list/", methods=["POST"])
@@ -353,6 +398,8 @@ def channel_list(headers, body):
 
 
 if __name__ == "__main__":
+    from start_backend import setup_rst_block  # NEW
+    setup_rst_block("0.0.0.0", 8001)  # NEW
     # Keep the Tracker on StreapRous port 8001 for peer traffic and API requests.
     app.prepare_address("0.0.0.0", 8001)
     app.run()

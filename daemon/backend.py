@@ -61,6 +61,7 @@ from streaprous_socket.streaprous_raw_connection import (
     get_interface_ip,
     DEFAULT_INTERFACE_NAME
 )
+from streaprous_socket.streaprous_packet_dispatcher import start_packet_dispatcher
 
 import selectors
 sel = selectors.DefaultSelector()
@@ -203,6 +204,7 @@ def run_backend(ip, port, routes, interface=None, on_ready=None):
         # Create raw socket
         server = create_raw_socket()
         raw_socket_server = server
+        start_packet_dispatcher(server, port)
         if on_ready is not None:
             local_ip = ip
             if ip == "0.0.0.0":

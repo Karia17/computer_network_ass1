@@ -509,8 +509,6 @@ def connect_raw(
     with connections_lock:
         current = connections.get(key)
         if current is not None:
-            if current.state == "ESTABLISHED":
-                return current
             raise ConnectionError(f"Connection to {key} is not available")
         connections[key] = pending
 

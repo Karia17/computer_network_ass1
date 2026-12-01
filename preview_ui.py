@@ -59,7 +59,7 @@ class UIPreviewHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header('Content-Type', 'application/json')
             self.send_header('Set-Cookie', 'session_id=demo_session_token_12345; Path=/; HttpOnly; SameSite=Lax')
             self.end_headers()
-            resp = json.dumps({'status': 'success', 'username': username, 'message': 'Đăng nhập thành công'})
+            resp = json.dumps({'status': 'ready', 'username': username, 'port': 9001, 'message': 'Đăng nhập thành công'})
             self.wfile.write(resp.encode('utf-8'))
             print(f"[UI Preview POST] Đăng nhập thành công cho user '{username}' (Đã cấp Cookie session_id)")
             return
