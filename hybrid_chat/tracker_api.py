@@ -89,7 +89,9 @@ def login(headers, body):
         "Cache-Control": "no-store"
     }
 
+    # 1. Authenticate user (KEEP ORIGINAL)
     authorization = headers.get("Authorization", "")
+
     try:
         request = Request()
         username, password = request.prepare_auth(authorization)
@@ -109,14 +111,19 @@ def login(headers, body):
             "message": "Invalid username or password"
         }, 401, auth_headers
 
+    # 2. Parse request body
     try:
         data = _json_body(body)
 
-        ip = str(ipaddress.IPv4Address(data.get("ip", "")))
-        port = data.get("port", 9000)
+        # CLI sends endpoint, browser does not.
+        is_cli_login = "ip" in data or "port" in data
 
-        if type(port) is not int or not 1 <= port <= 65535:
-            raise ValueError("Invalid peer port")
+        if is_cli_login:
+            ip = str(ipaddress.IPv4Address(data.get("ip", "")))
+            port = data.get("port", 9000)
+
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError("Invalid peer port")
 
     except ValueError as exc:
         return {
@@ -125,17 +132,42 @@ def login(headers, body):
         }, 400
 
     with session_lock:
-        try:
-            peer_info, discovery_token = allocate_peer(
-                username, ip, port
-            )
-        except (RuntimeError, OSError, ValueError) as exc:
-            print(f"[Tracker] Peer allocation failed: {exc}")
-            return {
-                "status": "error",
-                "message": "Unable to allocate peer"
-            }, 503
 
+        # 3. CLI login: KEEP ORIGINAL ALLOCATION FLOW
+        if is_cli_login:
+            try:
+                peer_info, discovery_token = allocate_peer(
+                    username, ip, port
+                )
+            except (RuntimeError, OSError, ValueError) as exc:
+                print(f"[Tracker] Peer allocation failed: {exc}")
+                return {
+                    "status": "error",
+                    "message": "Unable to allocate peer"
+                }, 503
+
+        # 4. Browser login: REUSE EXISTING PEER
+        else:
+            with peer_api._allocation_lock, peer_list_lock:
+                peer_info = peer_api._allocated_peers.get(username)
+
+                registered_peer = (
+                    peer_list.get(peer_info["peer_id"])
+                    if peer_info else None
+                )
+
+                if (
+                    registered_peer is None
+                    or registered_peer["status"] != "online"
+                    or time.time() - registered_peer["last_seen"]
+                        >= PEER_TIMEOUT
+                ):
+                    return {
+                        "status": "error",
+                        "message": "Please start Peer CLI first"
+                    }, 409
+
+        # 5. Create session (KEEP ORIGINAL)
         peer_id = peer_info["peer_id"]
         token = secrets.token_urlsafe(24)
 
@@ -143,15 +175,22 @@ def login(headers, body):
             "username": username,
             "peer_id": peer_id,
         }
+
+    # 6. Build response
+    result = {
+        "status": "success",
+        "username": username,
+        "peer_id": peer_id,
+        "ip": peer_info["ip"],
+        "port": peer_info["port"],
+    }
+
+    # Only CLI needs the discovery token.
+    if is_cli_login:
+        result["peer_token"] = discovery_token
+
     return (
-        {
-            "status": "success",
-            "username": username,
-            "peer_id": peer_id,
-            "ip": peer_info["ip"],
-            "port": peer_info["port"],
-            "peer_token": discovery_token
-        },
+        result,
         200,
         {
             "Set-Cookie": (
