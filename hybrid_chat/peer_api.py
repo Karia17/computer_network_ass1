@@ -643,6 +643,180 @@ def send_peer(headers, body):
 
 
 
+@app.route("/broadcast-channel/", methods=["POST"])
+def broadcast_channel(headers, body):
+    """Broadcast a message to all connected peers in a specific channel."""
+
+    status = _verify_peer_owner(headers)
+    if status != 200:
+        return {"status": "error", "message": "Unauthorized peer"}, status
+
+    try:
+        data = _parse_json(body)
+        channel = data.get("channel")
+        content = data.get("content")
+
+        # 1. Validate input
+        if not isinstance(channel, str) or not channel.strip():
+            return {"status": "error",
+                "message": "[broadcast-channel] channel must be a non-empty string"}, 400
+
+        if not isinstance(content, str) or not content.strip():
+            return {"status": "error",
+                "message": "[broadcast-channel] content must be a non-empty string"}, 400
+
+        channel = channel.strip()
+
+        # 2. Build message
+        message = {
+            "sender": local_peer_info.get("username"),
+            "receiver": "all",
+            "channel": channel,
+            "type": "channel",
+            "content": content,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+
+        sender_peer_id = local_peer_info.get("peer_id")
+
+        if not sender_peer_id:
+            return {"status": "error",
+                "message": "[broadcast-channel] Sender peer ID is required"}, 500
+
+        message["message_id"] = f"msg_{uuid.uuid4().hex}"
+
+        # 3. Refresh peer list before broadcast
+        request_status = _request_peer_list(headers)
+
+        if request_status != 200:
+            return {"status": "error",
+                "message": "[broadcast-channel] Failed to retrieve peer list"}, request_status
+
+        local_endpoint = (
+            str(local_peer_info.get("ip", "")).strip(),
+            local_peer_info.get("port"),
+        )
+
+        candidates = []
+
+        with connected_peer_lock:
+
+            # Check sender channel membership
+            sender_peer = peer_list.get(sender_peer_id, {})
+
+            if channel not in sender_peer.get("channels", []):
+                return {"status": "error",
+                    "message": "[broadcast-channel] Sender is not a member of this channel"}, 403
+
+            # Select connected peers in the same channel
+            for record in peer_list.values():
+
+                # Skip unconnected peers and sender
+                if (
+                    not record.get("_contact")
+                    or (record.get("ip"), record.get("port")) == local_endpoint
+                ):
+                    continue
+
+                # Check receiver channel membership
+                if channel not in record.get("channels", []):
+                    continue
+
+                peer = dict(record)
+
+                # Validate peer IP
+                if not isinstance(peer.get("ip"), str) or not peer["ip"].strip():
+                    continue
+
+                # Validate peer port
+                try:
+                    port = int(peer["port"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+
+                if not 1 <= port <= 65535:
+                    continue
+
+                peer["ip"] = peer["ip"].strip()
+                peer["port"] = port
+
+                # Do not send the message to itself
+                if (
+                    peer.get("peer_id") == sender_peer_id
+                    or peer.get("username") == local_peer_info.get("username")
+                ):
+                    continue
+
+                candidates.append(peer)
+
+        # 4. Check whether any eligible peers exist
+        target_count = len(candidates)
+
+        if target_count == 0:
+            return {
+                "status": "error",
+                "message": "[broadcast-channel] No eligible peers in this channel",
+                "receivers_count": 0,
+                "target_count": 0,
+                "failed_count": 0,
+            }, 409
+
+        # 5. Deliver message to one peer
+        def deliver(peer):
+            try:
+                response, status = _raw_http_request(
+                    peer, "POST", "/receive-message/", message
+                )
+            except (RuntimeError, OSError, ValueError):
+                return False
+
+            return (
+                status == 200
+                and isinstance(response, dict)
+                and response.get("status") == "received"
+                and response.get("message_id") == message["message_id"]
+            )
+
+        # 6. Broadcast concurrently
+        with ThreadPoolExecutor(
+            max_workers=min(16, target_count)
+        ) as executor:
+            receivers_count = sum(executor.map(deliver, candidates))
+
+        failed_count = target_count - receivers_count
+
+        # 7. No successful acknowledgment
+        if receivers_count == 0:
+            return {
+                "status": "error",
+                "message": "[broadcast-channel] No peer acknowledged the message",
+                "receivers_count": 0,
+                "target_count": target_count,
+                "failed_count": failed_count,
+            }, 502
+
+        with message_queue_lock:
+            message_queue.append(message)
+            received_message_ids.add(message["message_id"])
+
+        # 8. Partial or complete success
+        return {
+            "status": "broadcasted",
+            "channel": channel,
+            "receivers_count": receivers_count,
+            "target_count": target_count,
+            "failed_count": failed_count,
+            "partial": receivers_count < target_count,
+        }, 200
+
+    except ValueError as exc:
+        return {"status": "error",
+            "message": f"[broadcast-channel] {exc}"}, 400
+
+    except (RuntimeError, OSError) as exc:
+        return {"status": "error",
+            "message": f"[broadcast-channel] {exc}"}, 502
+
 @app.route("/broadcast-peer/", methods=["POST"])
 def broadcast_peer(headers, body):
     """Broadcast a message to all connected peers."""
@@ -786,13 +960,6 @@ def broadcast_peer(headers, body):
 
     except (RuntimeError, OSError) as exc:
         return {"status": "error", "message": f"[broadcast-peer] {exc}"}, 502
-
-
-sender_peer = {
-    "username": "user1",
-    "channels": ["networking", "database"]
-}
-
 
 def allocate_peer(username, ip, port=9000): #ok
     """Allocate a peer identity without starting a peer process."""
