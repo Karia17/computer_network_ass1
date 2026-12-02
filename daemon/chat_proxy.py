@@ -23,6 +23,7 @@ PEER_ROUTES = {
     "/connect-peer/": "POST",
     "/send-peer/": "POST",
     "/broadcast-peer/": "POST",
+    "/broadcast-channel/": "POST",
     "/messages/": "GET",
 }
 PAGES = {"/": "login.html", "/index.html": "index.html",

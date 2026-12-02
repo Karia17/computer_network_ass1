@@ -8,12 +8,15 @@ import ipaddress
 
 from daemon.streaprous import StreapRous
 from daemon.request import Request
+from hybrid_chat import peer_api
 from hybrid_chat.peer_api import allocate_peer
 
 app = StreapRous()
-
+PEER_TIMEOUT = 30  # seconds
 peer_list = {}                 # peer_id -> peer record
 peer_list_lock = threading.RLock()
+discovery_tokens = {}          # peer_id -> credential for the peer daemon
+logged_out_peer_ids = set()    # reject delayed registration requests after logout
 channels = {}                  # channel -> set of usernames
 channels_lock = threading.RLock()
 sessions = {}                  # session_id -> {username, peer_id}
@@ -46,7 +49,7 @@ def _username(data):
         raise ValueError("username must be a non-empty string")
     return name.strip()
 
-def _session_username(headers):
+def _session_token(headers):
     cookie_header = headers.get("cookie", "") #Vì headers là một đối tượng CaseInsensitiveDict, nên không cần kiểm tra kiểu dữ liệu nữa
     token = None
     for part in cookie_header.split(";"):
@@ -54,13 +57,30 @@ def _session_username(headers):
         if separator and key == "session_id":
             token = value
             break
-    if not token:
-        return None
+    return token
+
+def _session_username(headers):
+    token = _session_token(headers)
     with session_lock:
         session = sessions.get(token)
         if session is None:
             return None
         return session["username"]
+
+@app.route("/verify-session/", methods=["GET"])
+def verify_session(headers, body):
+    response_headers = {"Cache-Control": "no-store"}
+    with session_lock:
+        session = sessions.get(_session_token(headers))
+        if session is None:
+            return {
+                "status": "error",
+                "message": "Missing or invalid session cookie",
+            }, 401, response_headers
+        return {
+            "username": session["username"],
+            "peer_id": session["peer_id"],
+        }, 200, response_headers
 
 @app.route("/login/", methods=["POST"])
 def login(headers, body):
@@ -69,7 +89,9 @@ def login(headers, body):
         "Cache-Control": "no-store"
     }
 
+    # 1. Authenticate user (KEEP ORIGINAL)
     authorization = headers.get("Authorization", "")
+
     try:
         request = Request()
         username, password = request.prepare_auth(authorization)
@@ -89,31 +111,86 @@ def login(headers, body):
             "message": "Invalid username or password"
         }, 401, auth_headers
 
+    # 2. Parse request body
     try:
-        peer_info = allocate_peer(username)
-    except (RuntimeError, OSError) as exc:
-        print(f"[Tracker] Peer allocation failed: {exc}")
+        data = _json_body(body)
+
+        # CLI sends endpoint, browser does not.
+        is_cli_login = "ip" in data or "port" in data
+
+        if is_cli_login:
+            ip = str(ipaddress.IPv4Address(data.get("ip", "")))
+            port = data.get("port", 9000)
+
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError("Invalid peer port")
+
+    except ValueError as exc:
         return {
             "status": "error",
-            "message": "Unable to initialize peer"
-        }, 503
-
-    token = secrets.token_urlsafe(24)
+            "message": str(exc)
+        }, 400
 
     with session_lock:
+
+        # 3. CLI login: KEEP ORIGINAL ALLOCATION FLOW
+        if is_cli_login:
+            try:
+                peer_info, discovery_token = allocate_peer(
+                    username, ip, port
+                )
+            except (RuntimeError, OSError, ValueError) as exc:
+                print(f"[Tracker] Peer allocation failed: {exc}")
+                return {
+                    "status": "error",
+                    "message": "Unable to allocate peer"
+                }, 503
+
+        # 4. Browser login: REUSE EXISTING PEER
+        else:
+            with peer_api._allocation_lock, peer_list_lock:
+                peer_info = peer_api._allocated_peers.get(username)
+
+                registered_peer = (
+                    peer_list.get(peer_info["peer_id"])
+                    if peer_info else None
+                )
+
+                if (
+                    registered_peer is None
+                    or registered_peer["status"] != "online"
+                    or time.time() - registered_peer["last_seen"]
+                        >= PEER_TIMEOUT
+                ):
+                    return {
+                        "status": "error",
+                        "message": "Please start Peer CLI first"
+                    }, 409
+
+        # 5. Create session (KEEP ORIGINAL)
+        peer_id = peer_info["peer_id"]
+        token = secrets.token_urlsafe(24)
+
         sessions[token] = {
             "username": username,
-            "peer_id": peer_info["peer_id"],
+            "peer_id": peer_id,
         }
 
+    # 6. Build response
+    result = {
+        "status": "success",
+        "username": username,
+        "peer_id": peer_id,
+        "ip": peer_info["ip"],
+        "port": peer_info["port"],
+    }
+
+    # Only CLI needs the discovery token.
+    if is_cli_login:
+        result["peer_token"] = discovery_token
+
     return (
-        {
-            "status": "success",
-            "username": username,
-            "peer_id": peer_info["peer_id"],
-            "ip": peer_info["ip"],
-            "port": peer_info["port"]
-        },
+        result,
         200,
         {
             "Set-Cookie": (
@@ -122,6 +199,43 @@ def login(headers, body):
             "Cache-Control": "no-store"
         },
     )
+
+def remove_peer(username, peer_id):
+    """Remove a peer and its associated Tracker records."""
+    with session_lock, peer_api._allocation_lock:
+        allocation = peer_api._allocated_peers.get(username)
+        if allocation and allocation["peer_id"] == peer_id:
+            peer_api._allocated_peers.pop(username, None)
+            with channels_lock:
+                for channel, members in list(channels.items()):
+                    members.discard(username)
+
+                    if not members:
+                        del channels[channel]
+
+        with peer_list_lock:
+            peer_list.pop(peer_id, None)
+            discovery_tokens.pop(peer_id, None)
+            logged_out_peer_ids.add(peer_id)
+
+        for token, record in list(sessions.items()):
+            if record["peer_id"] == peer_id:
+                del sessions[token]      
+
+@app.route("/logout/", methods=["POST"])
+def logout(headers, body):
+    response_headers = {
+        "Set-Cookie": "session_id=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
+        "Cache-Control": "no-store",
+    }
+    with session_lock:
+        session = sessions.get(_session_token(headers))
+        if session is None:
+            return {"status": "error", "message": "Missing or invalid session cookie"}, 401, response_headers
+        username, peer_id = session["username"], session["peer_id"]
+        remove_peer(username, peer_id)
+    return {"status": "success"}, 200, response_headers
+
 
 @app.route("/submit-info/", methods=["POST"])
 def submit_info(headers, body):
@@ -132,6 +246,9 @@ def submit_info(headers, body):
         ip = data.get("ip")
         port = data.get("port")
         username = _username(data)
+        discovery_token = headers.get("peer_token")
+        if discovery_token is not None and (not discovery_token.isascii() or len(discovery_token) < 32):
+            raise ValueError("Invalid peer discovery token")
 
         if not isinstance(peer_id, str) or not peer_id.strip():
             raise ValueError("peer_id must be a non-empty string")
@@ -158,32 +275,34 @@ def submit_info(headers, body):
         if username not in ACCOUNTS:
             raise ValueError("Unknown username")
 
-        with peer_list_lock:
-            existing_peer = peer_list.get(peer_id)
+        with peer_api._allocation_lock, peer_list_lock:
+            if peer_id in logged_out_peer_ids:
+                return {"status": "error", "message": "Peer has logged out"}, 410
+            
+            if peer_id not in discovery_tokens or not secrets.compare_digest(
+                discovery_tokens[peer_id], discovery_token or ""):
+                return {"status": "error", "message": "Invalid peer discovery token"}, 403
+            allocated = peer_api._allocated_peers.get(username)
 
+            if (allocated is None or allocated["peer_id"] != peer_id or allocated["ip"] != ip or allocated["port"] != port):
+                return { "status": "error", "message": "Peer information does not match allocation" }, 403
+
+            existing_peer = peer_list.get(peer_id)
             if existing_peer is not None:
-                if (
-                    existing_peer["username"] != username
-                    or existing_peer["ip"] != ip
-                    or existing_peer["port"] != port
-                ):
-                    return {
-                        "status": "error",
-                        "message": "Peer ID already exists with different information"
-                    }, 409
+                if (existing_peer["username"] != username or existing_peer["ip"] != ip
+                    or existing_peer["port"] != port):
+                    return {"status": "error", "message": "Peer ID already exists with different information"}, 409
 
             for other_id, peer in peer_list.items():
                 if (
-                    other_id != peer_id
-                    and peer["ip"] == ip
-                    and peer["port"] == port
-                    and peer["status"] == "online"
-                ):
+                    other_id != peer_id and peer["ip"] == ip and peer["port"] == port and peer["status"] == "online"):
                     return {
                         "status": "error",
                         "message": "IP address and port are already in use"
                     }, 409
 
+            if discovery_token:
+                discovery_tokens[peer_id] = discovery_token
             peer_list[peer_id] = {
                 "peer_id": peer_id,
                 "ip": ip,
@@ -195,7 +314,7 @@ def submit_info(headers, body):
 
         return {
             "status": "registered",
-            "message": "Peer đã đăng ký thành công"
+            "message": "Peer successfully registered with the Tracker"
         }, 200
 
     except ValueError as exc:
@@ -207,20 +326,61 @@ def submit_info(headers, body):
 
 @app.route("/get-list/", methods=["GET"])
 def get_list(headers, body):
-    if not _session_username(headers):
-        return {
-            "status": "error",
-            "message": "Missing or invalid session cookie"
-        }, 401, {
-            "WWW-Authenticate": 'Basic realm="StreapRous"',
-            "Cache-Control": "no-store"
-        }
-    with peer_list_lock:
-        return [
-            {"peer_id": peer["peer_id"], "username": peer["username"], "ip": peer["ip"], "port": peer["port"], "status": peer["status"]}
-            for peer in peer_list.values()
-            if peer.get("status") == "online"
-        ], 200
+
+    with session_lock, peer_api._allocation_lock, peer_list_lock:
+
+        # 1. Remove inactive peers
+        now = time.time()
+
+        for peer_id, peer in list(peer_list.items()):
+            if now - peer["last_seen"] >= PEER_TIMEOUT:
+                remove_peer(peer["username"], peer_id)
+                print(f"[Tracker] Peer timed out: {peer['username']}")
+
+        # 2. Authenticate browser session
+        authenticated = _session_username(headers)
+
+        # 3. Authenticate peer and update heartbeat
+        peer_id = headers.get("peer_id")
+        expected = discovery_tokens.get(peer_id)
+        supplied = headers.get("peer_token", "")
+
+        if (
+            expected
+            and supplied.isascii()
+            and secrets.compare_digest(expected, supplied)
+            and peer_id in peer_list
+        ):
+            authenticated = True
+            peer_list[peer_id]["last_seen"] = time.time()
+
+        # 4. Reject unauthorized requests
+        if not authenticated:
+            return {
+                "status": "error",
+                "message": "Missing or invalid credentials"
+            }, 401, {
+                "WWW-Authenticate": 'Basic realm="StreapRous"',
+                "Cache-Control": "no-store"
+            }
+
+        # 5. Return online peers
+        with channels_lock:
+            return [{
+                "peer_id": peer["peer_id"],
+                "username": peer["username"],
+                "ip": peer["ip"],
+                "port": peer["port"],
+                "status": peer["status"],
+                "channels": [
+                    name
+                    for name, members in channels.items()
+                    if peer["username"] in members
+                ],
+            }
+                for peer in peer_list.values()
+                if peer.get("status") == "online"
+            ], 200
 
 
 @app.route("/add-list/", methods=["POST"])
@@ -245,7 +405,9 @@ def add_list(headers, body):
         if not isinstance(channel, str) or not channel.strip():
             raise ValueError("channel must be a non-empty string")
         channel = channel.strip()
-        with channels_lock:
+        with session_lock, channels_lock:
+            if _session_username(headers) != username:
+                return {"status": "error", "message": "Missing or invalid session cookie"}, 401
             channels.setdefault(channel, set()).add(username)
         return {"status": "joined", "channel": channel}, 200
     except ValueError as exc:
@@ -274,7 +436,16 @@ def channel_list(headers, body):
     return {"channels": joined}, 200
 
 
-if __name__ == "__main__":
-    # Keep the Tracker on StreapRous port 8001 for peer traffic and API requests.
-    app.prepare_address("0.0.0.0", 8001)
-    app.run()
+def start_tracker(ip="0.0.0.0", port=8000):
+
+    from start_backend import (
+        setup_rst_block,
+        detect_interface
+    )
+
+    interface = detect_interface(ip)
+
+    setup_rst_block(ip, port)
+
+    app.prepare_address(ip, port)
+    app.run(interface=interface)

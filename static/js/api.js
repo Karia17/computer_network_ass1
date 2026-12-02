@@ -8,6 +8,7 @@ const API_PATH = Object.freeze({
   connect: '/connect-peer/',
   send: '/send-peer/',
   broadcast: '/broadcast-peer/',
+  broadcastChannel: '/broadcast-channel/',
   messages: '/messages/',
   logout: '/logout/',
   mockLogout: '/logout/'
@@ -148,7 +149,8 @@ const API = {
   },
 
   async broadcast(channel, content, signal) {
-    const data = await apiRequest(API_PATH.broadcast, { method: 'POST', body: { channel, content }, signal });
+    const endpoint = window.TV7_USE_MOCK === true ? API_PATH.broadcast : API_PATH.broadcastChannel;
+    const data = await apiRequest(endpoint, { method: 'POST', body: { channel, content }, signal });
     expectPayload(data?.status === 'broadcasted' && Number.isInteger(data.receivers_count) &&
       data.receivers_count >= 0, 'broadcast');
     return data.receivers_count;

@@ -83,7 +83,7 @@ function initChat(identity) {
   }
 
   function messageTarget(message) {
-    if (message.type === 'broadcast' && textValue(message.channel)) {
+    if ((message.type === 'channel' || message.type === 'broadcast') && textValue(message.channel)) {
       return { type: 'channel', name: message.channel };
     }
     if (message.type === 'direct' && textValue(message.receiver)) {

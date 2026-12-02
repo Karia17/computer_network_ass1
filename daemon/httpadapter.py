@@ -298,7 +298,11 @@ class HttpAdapter:
             data = b""
 
             while True:
-                chunk = run_conn_recv(raw_socket, conn_info)
+                chunk = run_conn_recv(
+                    raw_socket,
+                    conn_info,
+                    timeout=15
+                )
 
                 if not chunk:
                     return
@@ -415,28 +419,33 @@ class HttpAdapter:
                     )
             else:
                 response = resp.build_response(req)
+        except TimeoutError as e:
+            print(f"[HttpAdapter] Request timeout: {e}")
+            return
         except Exception as e:
             print(f"[HttpAdapter] Error executing hook: {e}")
             response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         finally:
-            # Send response using streaprous raw connection
-            response = response if isinstance(response, bytes) else response.encode("utf-8")
-            if response:
-                print(f"[HttpAdapter] HTTP response sent ({len(response)} bytes)")
+            try:
+                # Send response using streaprous raw connection
+                response = response if isinstance(response, bytes) else response.encode("utf-8")
+                if response:
+                    print(f"[HttpAdapter] HTTP response sent ({len(response)} bytes)")
+                    #
+                    # TODO run_conn_send packet
+                    # run_conn_send(..)
+                    run_conn_send(raw_socket, conn_info, response)
+                        
+                    # Wait longer to ensure response is transmitted, client processes it, and sends ACK
+                    import time
+                    time.sleep(0.5)
+                    
+                # Close connection with FIN packet
                 #
                 # TODO run_conn_send packet
-                # run_conn_send(..)
-                run_conn_send(raw_socket, conn_info, response)
-                    
-                # Wait longer to ensure response is transmitted, client processes it, and sends ACK
-                import time
-                time.sleep(0.5)
-                
-            # Close connection with FIN packet
-            #
-            # TODO run_conn_send packet
-            # close_connection(...)
-            close_connection(raw_socket, conn_info)
+                # close_connection(...)
+            finally:
+                close_connection(raw_socket, conn_info)
 
     async def handle_client_coroutine(self, reader, writer):
         """

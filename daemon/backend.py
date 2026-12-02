@@ -61,6 +61,7 @@ from streaprous_socket.streaprous_raw_connection import (
     get_interface_ip,
     DEFAULT_INTERFACE_NAME
 )
+from streaprous_socket.streaprous_packet_dispatcher import start_packet_dispatcher
 
 import selectors
 sel = selectors.DefaultSelector()
@@ -203,6 +204,7 @@ def run_backend(ip, port, routes, interface=None, on_ready=None):
         # Create raw socket
         server = create_raw_socket()
         raw_socket_server = server
+        start_packet_dispatcher(server, port)
         if on_ready is not None:
             local_ip = ip
             if ip == "0.0.0.0":
@@ -302,11 +304,40 @@ def run_backend_standard(ip, port, routes):
 def create_backend(ip, port, routes={}, interface=None, on_ready=None):
     """
     Entry point for creating and running the backend server.
-
-    :param ip (str): IP address to bind the server.
-    :param port (int): Port number to listen on.
-    :param routes (dict, optional): Dictionary of route handlers. Defaults to empty dict.
-    :param interface (str, optional): Network interface to bind to. Defaults to platform default.
     """
 
-    run_backend(ip, port, routes, interface, on_ready=on_ready)
+    from pathlib import Path
+
+    config_path = (
+        Path(__file__).resolve().parent.parent
+        / "config"
+        / "peer.conf"
+    )
+
+    # Automatically initialize Hybrid Chat Peer
+    if (
+        not routes
+        and on_ready is None
+        and 9000 <= port <= 9999
+        and config_path.is_file()
+    ):
+        from hybrid_chat.peer_api import prepare_peer_backend
+
+        # Auto-detect interface
+        if interface is None:
+            from start_backend import detect_interface
+            interface = detect_interface(ip)
+
+        # Resolve actual local IP
+        if ip == "0.0.0.0":
+            ip = get_interface_ip(interface)
+
+        routes, on_ready = prepare_peer_backend(
+            ip, port, interface
+        )
+
+    # Start backend as usual
+    run_backend(
+        ip, port, routes, interface,
+        on_ready=on_ready
+    )

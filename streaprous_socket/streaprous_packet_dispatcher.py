@@ -57,7 +57,7 @@ def _packet_dispatcher(s, listen_port):
             src_port, dest_port = struct.unpack('!HH', tcp[:4])
 
             # Verify the received packet matching the listen port
-            if dest_port != listen_port:   
+            if dest_port not in (listen_port, listen_port + 10000):
                 continue
             flags = tcp[13]
             is_syn = (flags & 0x02) and not (flags & 0x10)
@@ -72,7 +72,7 @@ def _packet_dispatcher(s, listen_port):
                     # known client_key connection exist in queues
                     target = client_key                                   
                     print(f"[Sock_dispatcher] Route packet to existing queue for {key} (flags=0x{flags:02x}, SYN={is_syn}, ACK={is_ack})")
-                elif is_syn:
+                elif is_syn and dest_port == listen_port:
                     # Non-established connection with syn handshaking
                     target = _packet_queues.setdefault(_SYN_KEY, queue.Queue(maxsize=100))
                     print(f"[Sock_dispatcher] Route SYN packet to SYN queue for {key}")
