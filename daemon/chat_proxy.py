@@ -215,8 +215,6 @@ class ChatRoutes:
         if not own_peer_online:
             raise ProxyError(503, "Your peer is not registered or unavailable")
 
-        if path == "/broadcast-peer/":
-            raise ProxyError(503, "Broadcast needs verified membership")
         if path == "/connect-peer/":
             data = decode_json(body, 400)
             if not isinstance(data, dict):

@@ -2,6 +2,8 @@ function initChat(identity) {
   const peerList = byId('peer-list');
   const channelList = byId('channel-list');
   const typeSelector = byId('msg-type-selector');
+  const globalOption = typeSelector.querySelector('option[value="global"]');
+  const globalName = 'Global';
   const refreshButton = byId('refresh-peers-btn');
   const logoutButton = byId('logout-btn');
   const addChannelButton = byId('add-channel-btn');
@@ -22,7 +24,8 @@ function initChat(identity) {
   let sending = false;
   let refreshInFlight;
   const seenIds = new Set();
-  const conversations = { direct: new Map(), channel: new Map() };
+  const conversations = { direct: new Map(), channel: new Map(), global: new Map() };
+  if (globalOption) globalOption.hidden = isMock;
 
   function setStatus(message, id = 'chat-status') {
     const status = byId(id);
@@ -30,9 +33,9 @@ function initChat(identity) {
     status.hidden = !message;
   }
 
-  function handleError(error, id) {
+  function handleError(error, id, checkPeerOwnership = false) {
     if (signal.aborted) return;
-    if (error.status === 401 || error.status === 403) {
+    if (error.status === 401 || (checkPeerOwnership && error.status === 403)) {
       lifetime.abort();
       goToLogin('session');
       return;
@@ -80,11 +83,18 @@ function initChat(identity) {
   function renderLists() {
     renderPeers();
     renderList(channelList, 'channel', channels.map(row => row.channel));
+    if (globalOption) {
+      const unread = conversations.global.get(globalName)?.unread || 0;
+      globalOption.textContent = unread ? `Broadcast (Global) (${unread})` : 'Broadcast (Global)';
+    }
   }
 
   function messageTarget(message) {
     if ((message.type === 'channel' || message.type === 'broadcast') && textValue(message.channel)) {
       return { type: 'channel', name: message.channel };
+    }
+    if (message.type === 'broadcast' && message.channel === null && message.receiver === 'all') {
+      return { type: 'global', name: globalName };
     }
     if (message.type === 'direct' && textValue(message.receiver)) {
       const other = message.sender === identity.username ? message.receiver : message.sender;
@@ -130,7 +140,7 @@ function initChat(identity) {
     const direct = type === 'direct';
     byId('current-channel-icon').textContent = direct ? '@' : '#';
     byId('current-channel-title').textContent = name;
-    typeSelector.value = direct ? 'direct' : 'broadcast';
+    typeSelector.value = type === 'channel' ? 'broadcast' : type;
     renderLists();
     renderActiveMessages();
     syncControls();
@@ -140,7 +150,7 @@ function initChat(identity) {
     addChannelButton.disabled = !ready;
     typeSelector.disabled = !ready;
     const online = active?.type === 'direct' && peers.some(peer => peer.username === active.name);
-    const canSend = ready && (online || active?.type === 'channel');
+    const canSend = ready && (online || active?.type === 'channel' || active?.type === 'global');
     sendButton.disabled = !canSend || sending;
     messageInput.disabled = !canSend || sending;
     const description = byId('current-channel-desc');
@@ -150,6 +160,8 @@ function initChat(identity) {
     } else if (active?.type === 'channel') {
       description.textContent = `Channel #${active.name}`;
       if (!isMock) description.textContent += ' · Broadcast requires verified membership.';
+    } else if (active?.type === 'global') {
+      description.textContent = 'Broadcast to connected peers';
     }
   }
 
@@ -243,7 +255,7 @@ function initChat(identity) {
       }
       setStatus(unclassifiedIds.size ? `${unclassifiedIds.size} message(s) lack conversation details from the Peer API.` : '', 'poll-status');
     } catch (error) {
-      handleError(error, 'poll-status');
+      handleError(error, 'poll-status', true);
     }
   }
 
@@ -264,7 +276,9 @@ function initChat(identity) {
         setStatus(`Direct delivery to ${name} confirmed.`);
         confirmed = true;
       } else {
-        const count = await API.broadcast(name, content, signal);
+        const count = type === 'global'
+          ? await API.broadcastGlobal(content, signal)
+          : await API.broadcast(name, content, signal);
         setStatus(count === 0 ? 'No peer acknowledged the broadcast.' : `Broadcast acknowledged by ${count} peer(s).`);
         confirmed = count > 0;
       }
@@ -312,11 +326,19 @@ function initChat(identity) {
     });
   }
   typeSelector.addEventListener('change', () => {
+    if (typeSelector.value === 'global') {
+      selectConversation('global', globalName);
+      return;
+    }
     const direct = typeSelector.value === 'direct';
     const list = direct ? peerList : channelList;
     const item = list.querySelector('.list-item');
-    if (item) selectConversation(item.dataset.type, item.dataset.target);
-    else typeSelector.value = active?.type === 'direct' ? 'direct' : 'broadcast';
+    if (item) {
+      selectConversation(item.dataset.type, item.dataset.target);
+    } else {
+      const activeType = active?.type;
+      typeSelector.value = activeType && activeType !== 'channel' ? activeType : 'broadcast';
+    }
   });
   refreshButton.addEventListener('click', refreshLists);
   sendButton.addEventListener('click', sendMessage);

@@ -96,6 +96,13 @@ function normalizeMessage(row) {
   };
 }
 
+async function sendBroadcast(path, body, signal) {
+  const data = await apiRequest(path, { method: 'POST', body, signal });
+  expectPayload(data?.status === 'broadcasted' &&
+    Number.isInteger(data.receivers_count) && data.receivers_count >= 0, 'broadcast');
+  return data.receivers_count;
+}
+
 const API = {
   expectPeer(peerId) {
     expectedPeerId = peerId;
@@ -150,10 +157,11 @@ const API = {
 
   async broadcast(channel, content, signal) {
     const endpoint = window.TV7_USE_MOCK === true ? API_PATH.broadcast : API_PATH.broadcastChannel;
-    const data = await apiRequest(endpoint, { method: 'POST', body: { channel, content }, signal });
-    expectPayload(data?.status === 'broadcasted' && Number.isInteger(data.receivers_count) &&
-      data.receivers_count >= 0, 'broadcast');
-    return data.receivers_count;
+    return sendBroadcast(endpoint, { channel, content }, signal);
+  },
+
+  async broadcastGlobal(content, signal) {
+    return sendBroadcast(API_PATH.broadcast, { content }, signal);
   },
 
   async getMessages(signal) {

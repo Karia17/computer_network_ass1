@@ -19,6 +19,7 @@ _peer_connect_locks_guard = threading.Lock()
 message_queue = deque(maxlen=1000)
 message_queue_lock = threading.Lock()
 local_peer_info = {}
+local_peer_token = None
 raw_interface = None
 _tracker_url = None
 received_message_ids = set()
@@ -298,18 +299,49 @@ def _register_with_retry(peer_info, token):
             print(f"[_register_with_retry] " f"Could not refresh peer list: {exc}")
         time.sleep(1)
 
-#call get-list
-def _request_peer_list(headers):
-    """Get the Tracker peer list from the request or the caller's session."""
-    cookies = {k: v for k, v in (headers or {}).items() if k.lower() == "cookie"}
+
+def _refresh_peer_list(headers):
+    """Refresh discovery using the caller's Tracker credentials."""
     with peer_discovery_lock:
-        peers, status = _raw_http_request( _tracker_endpoint(), "GET", "/get-list/", headers=cookies)
+        peers, status = _raw_http_request(
+            _tracker_endpoint(), "GET", "/get-list/", headers=headers,
+        )
         if status != 200:
             return status
         if not isinstance(peers, list):
             return 502
         _sync_peer_list(peers)
     return status
+
+
+def _request_peer_list(headers):
+    """Refresh discovery for a request from a signed-in user."""
+    cookies = {key: value for key, value in (headers or {}).items()
+               if key.lower() == "cookie"}
+    return _refresh_peer_list(cookies)
+
+
+def _recipient_is_channel_member(channel):
+    """Check local membership and refresh when discovery may be stale."""
+    peer_id = local_peer_info.get("peer_id")
+    with connected_peer_lock:
+        local_peer = peer_list.get(peer_id, {})
+        if channel in local_peer.get("channels", []):
+            return True
+
+    if not peer_id or not local_peer_token:
+        return False
+    credentials = {"peer_id": peer_id, "peer_token": local_peer_token}
+    try:
+        if _refresh_peer_list(credentials) != 200:
+            return False
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError):
+        return False
+
+    with connected_peer_lock:
+        local_peer = peer_list.get(peer_id, {})
+        return channel in local_peer.get("channels", [])
+
 
 @app.route("/connect-peer/", methods=["POST"])
 def connect_peer(headers, body):
@@ -397,11 +429,14 @@ def receive_message(headers, body):
             channel = channel.strip()
             message["channel"] = channel
 
-            # Check local channel membership
-            with connected_peer_lock:
-                local_peer = peer_list.get(local_peer_info.get("peer_id"), {})
-                if channel not in local_peer.get("channels", []):
-                    return {"status": "error", "message": "[receive-message] This peer is not a member of the channel"}, 403
+            if not _recipient_is_channel_member(channel):
+                return {
+                    "status": "error",
+                    "message": (
+                        "[receive-message] This peer is not a member of the "
+                        "channel"
+                    ),
+                }, 403
 
         # 5. Prepare acknowledgment
         message_id = message["message_id"]
@@ -532,7 +567,7 @@ def send_peer(headers, body):
 
 @app.route("/broadcast-channel/", methods=["POST"])
 def broadcast_channel(headers, body):
-    """Broadcast a message to all connected peers in a specific channel."""
+    """Broadcast a message to online members of a specific channel."""
     status = _verify_peer_owner(headers)
     if status != 200:
         return {"status": "error", "message": "Unauthorized peer"}, status
@@ -576,13 +611,10 @@ def broadcast_channel(headers, body):
             if channel not in sender_peer.get("channels", []):
                 return {"status": "error", "message": "[broadcast-channel] Sender is not a member of this channel"}, 403
 
-            # Select connected peers in the same channel
             for record in peer_list.values():
-                # Skip unconnected peers and sender
-                if (not record.get("_contact") or (record.get("ip"), record.get("port")) == local_endpoint):
+                if (record.get("ip"), record.get("port")) == local_endpoint:
                     continue
 
-                # Check receiver channel membership
                 if channel not in record.get("channels", []):
                     continue
 
@@ -808,7 +840,7 @@ def allocate_peer(username, ip, port=9000):
 
 def prepare_peer(peer_info, interface_name=None, tracker_url=None, token=None):
     """Run an allocated peer on its shared HTTP and raw TCP port."""
-    global _tracker_url, raw_interface
+    global _tracker_url, local_peer_token, raw_interface
     import re
     from start_backend import detect_interface
 
@@ -879,6 +911,7 @@ def prepare_peer(peer_info, interface_name=None, tracker_url=None, token=None):
     # 8. Initialize local peer state
     local_peer_info.clear()
     local_peer_info.update(validated_peer_info)
+    local_peer_token = token
     raw_interface = interface_name
     print("[main] Starting {username} as {peer_id} " "at {ip}:{port}".format(**validated_peer_info))
 
