@@ -1,11 +1,5 @@
-/* ==========================================================================
-   StreApRous Hybrid Chat Application - Styling
-   Author: TV 6 (Frontend Web UI & Channel Management)
-   Course: Computer Networks (CO3094) - HCMUT
-   ========================================================================== */
-
 :root {
-  --primary-color: #004b8d;       /* BK Blue */
+  --primary-color: #004b8d;      
   --primary-hover: #003366;
   --accent-color: #0d6efd;
   --bg-color: #f0f2f5;
@@ -49,9 +43,6 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* ==========================================================================
-   APP CONTAINER LAYOUT
-   ========================================================================== */
 .app-container {
   display: flex;
   height: 100vh;
@@ -59,9 +50,6 @@ body {
   overflow: hidden;
 }
 
-/* ==========================================================================
-   SIDEBAR (Channel Management & Peer Discovery)
-   ========================================================================== */
 .sidebar {
   width: 330px;
   min-width: 300px;
@@ -73,7 +61,6 @@ body {
   z-index: 10;
 }
 
-/* User Profile Header */
 .user-profile-card {
   padding: 16px 20px;
   border-bottom: 1px solid var(--border-color);
@@ -156,7 +143,6 @@ body {
   border-color: #fca5a5;
 }
 
-/* Sidebar Scrollable Section */
 .sidebar-sections {
   flex: 1;
   overflow-y: auto;
@@ -200,7 +186,6 @@ body {
   background-color: #e0f2fe;
 }
 
-/* List Items (Channels & Peers) */
 .item-list {
   list-style: none;
 }
@@ -269,9 +254,6 @@ body {
   text-align: center;
 }
 
-/* ==========================================================================
-   MAIN CHAT AREA
-   ========================================================================== */
 .chat-main {
   flex: 1;
   display: flex;
@@ -281,7 +263,6 @@ body {
   position: relative;
 }
 
-/* Chat Header */
 .chat-header {
   padding: 16px 24px;
   background-color: #ffffff;
@@ -327,7 +308,6 @@ body {
   background-color: #e5e7eb;
 }
 
-/* Message Window (Scrollable Area) */
 .message-container {
   flex: 1;
   overflow-y: auto;
@@ -337,7 +317,6 @@ body {
   gap: 16px;
 }
 
-/* Message Wrappers */
 .msg-wrapper {
   display: flex;
   flex-direction: column;
@@ -358,7 +337,6 @@ body {
   align-self: flex-end;
 }
 
-/* Message Metadata */
 .msg-meta {
   display: flex;
   align-items: center;
@@ -399,7 +377,6 @@ body {
   color: var(--text-light);
 }
 
-/* Message Bubble */
 .msg-bubble {
   padding: 12px 16px;
   border-radius: var(--radius-md);
@@ -434,7 +411,6 @@ body {
   text-align: center;
 }
 
-/* Message Input Bar */
 .chat-input-bar {
   padding: 16px 24px;
   background-color: #ffffff;
@@ -504,9 +480,6 @@ body {
   transform: translateY(0);
 }
 
-/* ==========================================================================
-   MODAL POPUPS (Add Channel / Connect Peer)
-   ========================================================================== */
 .modal-overlay {
   position: fixed;
   top: 0;
@@ -615,9 +588,6 @@ body {
   font-weight: 600;
 }
 
-/* ==========================================================================
-   LOGIN PAGE STYLING
-   ========================================================================== */
 .login-body {
   display: flex;
   align-items: center;
@@ -682,7 +652,6 @@ body {
   color: #78350f;
 }
 
-/* Custom Scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
