@@ -89,8 +89,13 @@ sudo python3 start_backend.py --server-ip 192.168.56.102 --server-port 9000
 Both values must match a Peer entry in `peer.conf`.
 
 ### Run http server proxy (terminal 2)
+- For default ip (0.0.0.0) and port (8080)
 ```bash
 python3 start_proxy.py
+```
+- Specify ip,port of proxy (in this case is peer's IP and port 8080):
+```bash
+python3 start_proxy.py --server-ip 192.168.56.102 --server-port 8080
 ```
 
 ### Access webapp using link: 
