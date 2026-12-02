@@ -61,7 +61,7 @@ class SendBufferManager:
             offset = 0
 
             while offset < len(payload) and free_slots > 0:
-                chunk = bytes(payload[offset:offset + self.MSS])
+                chunk = payload[offset:offset + self.MSS]
                 seq = self.next_seq
 
                 self.send_buffer[seq] = {

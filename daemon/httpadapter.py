@@ -27,7 +27,7 @@ from .dictionary import CaseInsensitiveDict
 import asyncio
 import inspect
 import time
-
+import json
 # Import streaprous raw connection functions
 from streaprous_socket.streaprous_raw_connection import (
     run_conn_recv,
@@ -68,7 +68,6 @@ class HttpAdapter:
         "conn_info",
         "raw_socket",
     ]
-
     def __init__(self, ip=None, port=None, conn=None, connaddr=None, routes=None):
         """
         Initialize a new HttpAdapter instance.
@@ -99,69 +98,181 @@ class HttpAdapter:
         #: raw socket for streaprous communication
         self.raw_socket = None
 
+
     def handle_client(self, conn, addr, routes):
-        """
-        Handle an incoming client connection.
 
-        This method reads the request from the socket, prepares the request object,
-        invokes the appropriate route handler if available, builds the response,
-        and sends it back to the client.
-
-        :param conn (socket): The client socket connection.
-        :param addr (tuple): The client's address.
-        :param routes (dict): The route mapping for dispatching requests.
-        """
-
-        # Connection handler.
         self.conn = conn
-        # Connection address.
         self.connaddr = addr
-        # Request handler
-        req = self.request
-        # Response handler
-        resp = self.response
 
-        # Handle the request
-        msg = conn.recv(1024).decode()
-        req.prepare(msg, routes)
-        print("[HttpAdapter] Invoke handle_client connection {}".format(addr))
+        req = Request()
+        resp = Response(req)
 
-        # Handle request hook
         response = b""
+
         try:
+            # Keep the original socket receiving logic
+            # Receive complete HTTP Headers
+            data = b""
+
+            while b"\r\n\r\n" not in data:
+                chunk = conn.recv(1024)
+
+                if not chunk:
+                    return
+
+                data += chunk
+
+                if len(data) > 65536 and b"\r\n\r\n" not in data:
+                    raise ValueError("HTTP Headers too large")
+
+            headers, body = data.split(b"\r\n\r\n", 1)
+
+            # Find Content-Length
+            content_length = 0
+            content_lengths = []
+
+            for line in headers.split(b"\r\n")[1:]:
+                name, separator, value = line.partition(b":")
+
+                if not separator:
+                    continue
+
+                if name.strip().lower() == b"transfer-encoding":
+                    raise ValueError("Transfer-Encoding is not supported")
+
+                if name.strip().lower() == b"content-length":
+                    content_lengths.append(int(value.strip()))
+
+            if content_lengths:
+                if len(set(content_lengths)) != 1:
+                    raise ValueError("Conflicting Content-Length")
+
+                content_length = content_lengths[0]
+
+            if content_length < 0 or content_length > 10485760:
+                raise ValueError("Invalid Content-Length")
+
+            # Receive complete HTTP Body
+            while len(body) < content_length:
+                chunk = conn.recv(1024)
+
+                if not chunk:
+                    conn.close()
+                    return
+
+                body += chunk
+
+            # Prepare Request
+            data = headers + b"\r\n\r\n" + body[:content_length]
+
+            msg = data.decode("utf-8")
+            req.prepare(msg, routes)
+
+            print(
+                "[HttpAdapter] Invoke handle_client "
+                "connection {}".format(addr)
+            )
+
             if req.hook:
-                #
-                # TODO: handle for App hook here
-                #
-                hook_res = req.hook(req.headers, req.body)
-                if inspect.iscoroutine(hook_res):
+                # Execute application route
+                hook_res = req.hook(
+                    req.headers,
+                    req.body
+                )
+
+                if inspect.isawaitable(hook_res):
                     hook_res = asyncio.run(hook_res)
-                if isinstance(hook_res, dict):
-                    import json
-                    body_bytes = json.dumps(hook_res).encode("utf-8")
+
+                # Default HTTP status
+                status_code = 200
+                extra_headers = {}
+
+                # Support:
+                # (body, status_code, headers)
+                if isinstance(hook_res, tuple):
+                    if len(hook_res) == 3:
+                        hook_res, status_code, extra_headers = (
+                            hook_res
+                        )
+                    elif len(hook_res) == 2:
+                        hook_res, status_code = hook_res
+                    else:
+                        raise ValueError(
+                            "Invalid hook response"
+                        )
+
+                resp.status_code = status_code
+
+                # Preserve application headers
+                for key, value in extra_headers.items():
+                    if key.lower() == "set-cookie":
+                        cookies = (
+                            value if isinstance(
+                                value, (list, tuple)
+                            ) else [value]
+                        )
+                        for cookie in cookies:
+                            if "\r" in str(cookie) or "\n" in str(cookie):
+                                raise ValueError("Invalid Set-Cookie")
+                            resp._set_cookie_headers.append(
+                                str(cookie)
+                            )
+                    else:
+                        resp.headers[key] = value
+
+                # Convert route result to response body
+                if isinstance(hook_res, (dict, list)):
+                    body_bytes = json.dumps(
+                        hook_res
+                    ).encode("utf-8")
+
+                    resp.headers.setdefault(
+                        "Content-Type",
+                        "application/json"
+                    )
+
                 elif isinstance(hook_res, str):
                     body_bytes = hook_res.encode("utf-8")
+                    resp.headers.setdefault(
+                        "Content-Type",
+                        "text/plain; charset=utf-8"
+                    )
+
                 elif isinstance(hook_res, bytes):
                     body_bytes = hook_res
-                else:
-                    body_bytes = str(hook_res).encode("utf-8")
-                response = (
-                    b"HTTP/1.1 200 OK\r\n"
-                    b"Content-Type: application/json\r\n"
-                    b"Content-Length: " + str(len(body_bytes)).encode("utf-8") + b"\r\n"
-                    b"Connection: close\r\n\r\n" + body_bytes
-                )
-            else:
-                # Build response
-                response = resp.build_response(req)
-        except Exception as e:
-            print("[HttpAdapter] Error building response: {}".format(e))
-            response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
+                    resp.headers.setdefault(
+                        "Content-Type",
+                        "application/octet-stream"
+                    )
 
-        #print("[HttpAdapter] Response content {}".format(response))
+                elif hook_res is None:
+                    body_bytes = b""
+
+                else:
+                    body_bytes = str(
+                        hook_res
+                    ).encode("utf-8")
+
+                # Use Response to build HTTP message
+                response = resp.build_response(
+                    req,
+                    envelop_content=body_bytes
+                )
+
+            else:
+                # Original static-file response
+                response = resp.build_response(req)
+
+        except Exception as e:
+            print(
+                "[HttpAdapter] Error building response: "
+                "{}".format(e)
+            )
+
+            response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
         conn.sendall(response)
         conn.close()
-
     def handle_client_raw(self, raw_socket, conn_info, routes):
         """
         Handle an incoming client connection using streaprous raw connection.
@@ -175,85 +286,166 @@ class HttpAdapter:
         :param routes (dict): The route mapping for dispatching requests.
         """
         # Request handler
-        req = self.request
+        req = Request()
         # Response handler
-        resp = self.response
+        resp = Response(req)
 
         print("[HttpAdapter] Invoke handle_client_raw for {}:{}".format(conn_info.client_ip, conn_info.client_port))
 
+        response = b""
+        try:
         # Receive data using streaprous raw connection
-        data = b""
-        while True:
-            chunk = run_conn_recv(raw_socket, conn_info)
-            if not chunk:
-                close_connection(raw_socket, conn_info)
-                return
-            data += chunk
-            if b"\r\n\r\n" not in data:
-                continue
-            headers, body = data.split(b"\r\n\r\n", 1)
-            content_length = 0
-            for line in headers.split(b"\r\n")[1:]:
-                name, separator, value = line.partition(b":")
-                if separator and name.strip().lower() == b"content-length":
-                    content_length = int(value.strip())
-                    if content_length < 0:
-                        raise ValueError("negative Content-Length")
-            if len(body) >= content_length:
-                break
-        
-        # Prepare request
-        msg = data.decode("utf-8")
-        req.prepare(msg, routes)
-        
-        # Handle request hook
-        if req.hook:
-            #
-            # TODO: handle for App hook here
-            #
-            try:
-                hook_res = req.hook(req.headers, req.body)
-                if inspect.iscoroutine(hook_res):
-                    hook_res = asyncio.run(hook_res)
-                if isinstance(hook_res, dict):
-                    import json
-                    body_bytes = json.dumps(hook_res).encode("utf-8")
-                elif isinstance(hook_res, str):
-                    body_bytes = hook_res.encode("utf-8")
-                elif isinstance(hook_res, bytes):
-                    body_bytes = hook_res
-                else:
-                    body_bytes = str(hook_res).encode("utf-8")
-                response = (
-                    b"HTTP/1.1 200 OK\r\n"
-                    b"Content-Type: application/json\r\n"
-                    b"Content-Length: " + str(len(body_bytes)).encode("utf-8") + b"\r\n"
-                    b"Connection: close\r\n\r\n" + body_bytes
+            data = b""
+
+            while True:
+                chunk = run_conn_recv(
+                    raw_socket,
+                    conn_info,
+                    timeout=15
                 )
-            except Exception as e:
-                print(f"[HttpAdapter] Error executing hook: {e}")
-                response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
-        else:
-            # Build response - returns bytes
-            response = resp.build_response(req)
+
+                if not chunk:
+                    return
+
+                data += chunk
+
+                if b"\r\n\r\n" not in data:
+                    if len(data) > 65536:
+                        raise ValueError("HTTP Headers too large")
+                    continue
+
+                headers, body = data.split(b"\r\n\r\n", 1)
+
+                if len(headers) > 65536:
+                    raise ValueError("HTTP Headers too large")
+
+                content_length = 0
+                content_lengths = []
+
+                for line in headers.split(b"\r\n")[1:]:
+                    name, separator, value = line.partition(b":")
+
+                    if not separator:
+                        continue
+
+                    if name.strip().lower() == b"transfer-encoding":
+                        raise ValueError(
+                            "Transfer-Encoding is not supported"
+                        )
+
+                    if name.strip().lower() == b"content-length":
+                        content_lengths.append(int(value.strip()))
+
+                if content_lengths:
+                    if len(set(content_lengths)) != 1:
+                        raise ValueError("Conflicting Content-Length")
+
+                    content_length = content_lengths[0]
+
+                if content_length < 0 or content_length > 10485760:
+                    raise ValueError("Invalid Content-Length")
+
+                if len(body) >= content_length:
+                    data = (
+                        headers
+                        + b"\r\n\r\n"
+                        + body[:content_length]
+                    )
+                    break
+
+            # Prepare request
+            msg = data.decode("utf-8")
+            req.prepare(msg, routes)
         
-        # Send response using streaprous raw connection
-        response = response if isinstance(response, bytes) else response.encode("utf-8")
-        print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
-        #
-        # TODO run_conn_send packet
-        # run_conn_send(..)
-        run_conn_send(raw_socket, conn_info, response)
-        
-        # Wait longer to ensure response is transmitted, client processes it, and sends ACK
-        import time
-        time.sleep(0.5)
-        
-        # Close connection with FIN packet
-        #
-        # TODO run_conn_send packet
-        # close_connection(...)
-        close_connection(raw_socket, conn_info)
+            # Handle request hook
+            if req.hook:
+                #
+                # TODO: handle for App hook here
+                #
+                    hook_res = req.hook(req.headers, req.body)
+                    if inspect.isawaitable(hook_res):
+                        hook_res = asyncio.run(hook_res)
+
+                    status_code = 200
+                    extra_headers = {}
+
+                    if isinstance(hook_res,tuple):
+                        if len(hook_res) == 3:
+                            hook_res,status_code,extra_headers = (hook_res)
+                        elif len(hook_res) == 2:
+                            hook_res,status_code = (hook_res)
+                        else:
+                            raise ValueError("Invalid hook response")
+                    resp.status_code = status_code
+
+                    for key,value in extra_headers.items():
+                        if key.lower() == "set-cookie":
+                            cookies = (value if isinstance(value,(list,tuple)) else [value])
+                            for cookie in cookies:
+                                if "\r" in str(cookie) or "\n" in str(cookie):
+                                    raise ValueError("Invalid Set-Cookie")
+                                resp._set_cookie_headers.append(
+                                    str(cookie)
+                                )
+                        else:
+                            resp.headers[key] = value
+                    if isinstance(hook_res, (dict,list)):
+                        body_bytes = json.dumps(hook_res).encode("utf-8") + b"\n"
+                        resp.headers.setdefault(
+                            "Content-Type",
+                            "application/json"
+                        )
+                    elif isinstance(hook_res, str):
+                        body_bytes = hook_res.encode("utf-8")
+
+                        resp.headers.setdefault(
+                            "Content-Type",
+                            "text/plain; charset=utf-8"
+                        )
+
+                    elif isinstance(hook_res, bytes):
+                        body_bytes = hook_res
+                        resp.headers.setdefault(
+                            "Content-Type",
+                            "application/octet-stream"
+                        )
+                    elif hook_res is None:
+                        body_bytes = b""
+                    else:
+                        body_bytes = str(hook_res).encode("utf-8")
+                    response = resp.build_response(
+                        req,
+                        envelop_content=body_bytes
+                    )
+            else:
+                response = resp.build_response(req)
+        except TimeoutError as e:
+            print(f"[HttpAdapter] Request timeout: {e}")
+            return
+        except Exception as e:
+            print(f"[HttpAdapter] Error executing hook: {e}")
+            response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        finally:
+            try:
+                # Send response using streaprous raw connection
+                response = response if isinstance(response, bytes) else response.encode("utf-8")
+                if response:
+                    print(f"[HttpAdapter] HTTP response sent ({len(response)} bytes)")
+                    #
+                    # TODO run_conn_send packet
+                    # run_conn_send(..)
+                    run_conn_send(raw_socket, conn_info, response)
+                        
+                    # Wait longer to ensure response is transmitted, client processes it, and sends ACK
+                    import time
+                    time.sleep(0.5)
+                    
+                # Close connection with FIN packet
+                #
+                # TODO run_conn_send packet
+                # close_connection(...)
+            finally:
+                close_connection(raw_socket, conn_info)
 
     async def handle_client_coroutine(self, reader, writer):
         """
@@ -268,55 +460,142 @@ class HttpAdapter:
         :param routes (dict): The route mapping for dispatching requests.
         """
         # Request handler
-        req = self.request
+        req = Request()
         # Response handler
-        resp = self.response
+        resp = Response(req)
 
         addr = writer.get_extra_info("peername")
         print("[HttpAdapter] Invoke handle_client_coroutine connection {})".format(addr))
 
         # TODO Handle the request asynchronously
-        msg = await reader.read(1024)
+        
+# Receive complete HTTP Headers
+        headers = await reader.readuntil(b"\r\n\r\n")
 
-        req.prepare(msg.decode("utf-8"), routes={})
+        if len(headers) > 65536:
+            raise ValueError("HTTP Headers too large")
+
+        # Find Content-Length
+        content_length = 0
+        content_lengths = []
+
+        for line in headers.split(b"\r\n")[1:]:
+            name, separator, value = line.partition(b":")
+
+            if not separator:
+                continue
+
+            if name.strip().lower() == b"transfer-encoding":
+                raise ValueError("Transfer-Encoding is not supported")
+
+            if name.strip().lower() == b"content-length":
+                content_lengths.append(int(value.strip()))
+
+        if content_lengths:
+            if len(set(content_lengths)) != 1:
+                raise ValueError("Conflicting Content-Length")
+
+            content_length = content_lengths[0]
+
+        if content_length < 0 or content_length > 10485760:
+            raise ValueError("Invalid Content-Length")
+
+        # Receive complete HTTP Body
+        body = await reader.readexactly(content_length)
+
+        # Prepare Request
+        msg = headers + body
+
+        req.prepare(
+            msg.decode("utf-8"),
+            routes=self.routes
+        )
+
 
         # Handle request hook
-        if req.hook:
-            #
-            # TODO: handle for App hook here
-            #
-            try:
-                hook_res = req.hook(req.headers, req.body)
-                if inspect.iscoroutine(hook_res):
-                    hook_res = await hook_res
-                if isinstance(hook_res, dict):
-                    import json
-                    body_bytes = json.dumps(hook_res).encode("utf-8")
-                elif isinstance(hook_res, str):
-                    body_bytes = hook_res.encode("utf-8")
-                elif isinstance(hook_res, bytes):
-                    body_bytes = hook_res
-                else:
-                    body_bytes = str(hook_res).encode("utf-8")
-                response = (
-                    b"HTTP/1.1 200 OK\r\n"
-                    b"Content-Type: application/json\r\n"
-                    b"Content-Length: " + str(len(body_bytes)).encode("utf-8") + b"\r\n"
-                    b"Connection: close\r\n\r\n" + body_bytes
-                )
-            except Exception as e:
-                print(f"[HttpAdapter] Error executing async hook: {e}")
-                response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
-        else:
+        try:
+            if req.hook:
+                #
+                # TODO: handle for App hook here
+                #
+                
+                    hook_res = req.hook(req.headers, req.body)
+                    if inspect.isawaitable(hook_res):
+                        hook_res = await hook_res
+
+                    status_code = 200
+                    extra_headers = {}
+
+                    if isinstance(hook_res, tuple):
+                        if len(hook_res) == 3:
+                            hook_res,status_code,extra_headers = (hook_res)
+                        elif len(hook_res) == 2:
+                            hook_res,status_code = (hook_res)
+
+                        else:
+                            raise ValueError("Invalid hook response")
+                    resp.status_code = int(status_code)
+
+                    if not isinstance(extra_headers,dict):
+                        raise TypeError("Response headers must be a dictionary")
+
+                    for key,value in extra_headers.items():
+                        if key.lower() == "set-cookie":
+                            if isinstance(value,(list,tuple)):
+                                cookies = value
+                            else:
+                                cookies = [value]
+                            for cookie in cookies:
+                                cookie = str(cookie)
+
+                                if("\r" in cookie or "\n" in cookie):
+                                    raise ValueError("Invalid Set-Cookie")
+                                resp._set_cookie_headers.append(cookie)
+                        else:
+                            resp.headers[key] = value
+                    if isinstance(hook_res, (dict,list)):
+                        body_bytes = json.dumps(hook_res).encode("utf-8") + b"\n"
+                        resp.headers.setdefault(
+                            "Content-Type",
+                            "application/json"
+                        )
+                    elif isinstance(hook_res, str):
+                        body_bytes = hook_res.encode("utf-8")
+                        resp.headers.setdefault(
+                            "Content-Type",
+                            "text/plain; charset=utf-8"
+                        )
+                    elif isinstance(hook_res, bytes):
+                        body_bytes = hook_res
+                        resp.headers.setdefault(
+                            "Content-Type",
+                            "application/octet-stream"
+                        )
+                    elif hook_res is None:
+                        body_bytes = b""
+                    else:
+                        body_bytes = str(hook_res).encode("utf-8")
+                    response = resp.build_response(
+                        req,
+                        envelop_content=body_bytes
+                    )
+            else:
+                response = resp.build_response(req)
+
+        except Exception as e:
+            print(f"[HttpAdapter] Error executing async hook: {e}")
+            response = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             # Build response
             #print("[HttpAdapter] Start **ASYNC** build_response with type {}".format(type(req)))
-            response = resp.build_response(req)
-
+        try:
         # Send all the response asynchronously
-        writer.write(response)
-        await writer.drain()
+            writer.write(response)
+            await writer.drain()
 
-    @property
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
     def extract_cookies(self, req, resp):
         """
         Build cookies from the :class:`Request <Request>` headers.
@@ -325,14 +604,8 @@ class HttpAdapter:
         :param resp: (Response) The res:class:`Response <Response>` object.
         :rtype: cookies - A dictionary of cookie key-value pairs.
         """
-        cookies = {}
-        for header in headers:
-            if header.startswith("Cookie:"):
-                cookie_str = header.split(":", 1)[1].strip()
-                for pair in cookie_str.split(";"):
-                    key, value = pair.strip().split("=")
-                    cookies[key] = value
-        return cookies
+
+        return dict(req.cookies or {})
 
     def build_response(self, req, resp):
         """Builds a :class:`Response <Response>` object 
@@ -341,21 +614,25 @@ class HttpAdapter:
         :param resp: The  response object.
         :rtype: Response
         """
-        response = Response()
+        response = Response(req)
 
         # Set encoding.
-        response.encoding = get_encoding_from_headers(response.headers)
+        response.encoding = resp.encoding
         response.raw = resp
         response.reason = response.raw.reason
+        response.status_code = resp.status_code
 
+        response.headers = CaseInsensitiveDict(resp.headers)
         if isinstance(req.url, bytes):
             response.url = req.url.decode("utf-8")
         else:
             response.url = req.url
 
         # Add new cookies from the server.
-        response.cookies = extract_cookies(req)
+        response.cookies = resp.cookies
+        response._content = resp._content
 
+        response._set_cookie_headers = list(getattr(resp,"_set_cookie_headers",[]))
         # Give the Response some context.
         response.request = req
         response.connection = self
@@ -369,19 +646,11 @@ class HttpAdapter:
         :param resp: The  response object.
         :rtype: Response
         """
-        response = Response(req)
+        response = self.build_response(req,resp)
+
+        response.headers["Content-Type"] = ("application/json")
 
         # Set encoding.
-        response.raw = resp
-
-        if isinstance(req.url, bytes):
-            response.url = req.url.decode("utf-8")
-        else:
-            response.url = req.url
-
-        # Give the Response some context.
-        response.request = req
-        response.connection = self
 
         return response
 
@@ -425,7 +694,17 @@ class HttpAdapter:
         
         :param request: :class:`Request <Request>` to add headers to.
         """
-        pass
+        if request.headers is None:
+            request.headers = CaseInsensitiveDict()
+
+        request.headers.setdefault(
+            "User-Agent", "StreapRous/1.0"
+        )
+
+        request.headers.setdefault(
+            "Accept", "*/*"
+        )
+        return None
 
     def build_proxy_headers(self, proxy):
         """Returns a dictionary of the headers to add to any request sent
@@ -442,9 +721,19 @@ class HttpAdapter:
         #       username, password =...
         # we provide dummy auth here
         #
-        username, password = ("user1", "password")
+        if not isinstance(proxy,dict):
+            return headers
 
-        if username:
-            headers["Proxy-Authorization"] = (username, password)
+        auth = proxy.get("auth")
+
+        if auth is None:
+            return headers
+
+        if not isinstance(auth,tuple) or len(auth) != 2:
+            raise ValueError("Proxy auth must be (username, password)")
+
+        req = Request()
+        authorization = req.prepare_auth(auth)
+        headers["Proxy-Authorization"] = authorization
 
         return headers

@@ -18,9 +18,9 @@
             body: JSON.stringify({ text: message })
          });
 
-        if (!response.ok) {
-            throw new Error("HTTP error " + response.status);
-        }
+        // if (!response.ok) {
+        //     throw new Error("HTTP error " + response.status);
+        // }
 
         const result = await response.text();
         document.getElementById("response").textContent = "Server replied: " + result;

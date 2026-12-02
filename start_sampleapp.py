@@ -28,9 +28,9 @@ import json
 import socket
 import argparse
 
-from apps import create_sampleapp
+from hybrid_chat.tracker_api import start_tracker
 
-PORT = 2026  # Default port
+PORT = 8000  # Default port
 
 if __name__ == "__main__":
     # Parse command-line arguments to configure server IP and port
@@ -43,4 +43,4 @@ if __name__ == "__main__":
     port = args.server_port
 
     # Prepare and launch the RESTful application
-    create_sampleapp(ip, port)
+    start_tracker(ip, port)

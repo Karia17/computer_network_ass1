@@ -76,7 +76,8 @@ conn_struct = namedtuple('conn_struct', [
     'recv_mgr',
     'lock',
     'flow_sender',
-], defaults=(None, None, None, None, None))
+],)
+conn_struct.__new__.__defaults__ = (None, None, None, None, None)
 
 
 # Global table to manage multiple connection
@@ -454,6 +455,227 @@ def _is_valid_final_ack(session, packet, tcph):
         and ack == session.expected_final_ack % (2**32)
     )
 
+def _is_valid_syn_ack(session, packet, tcph):
+    """Check whether SYN_ACK is valid or not"""
+    src_port, dst_port, _, ack = tcph[:4]
+    flags = tcph[5]
+    syn_ack = 0x02 | 0x10
+    if (flags & syn_ack) != syn_ack or flags & (0x01 | 0x04):
+        return False
+
+    return (
+        session.state == "SYN_SENT"
+        and socket.inet_ntoa(packet[12:16]) == session.client_ip
+        and socket.inet_ntoa(packet[16:20]) == session.server_ip
+        and src_port == session.client_port
+        and dst_port == session.server_port
+        and ack == (session.server_seq + 1) % (2**32)
+    )
+
+
+def connect_raw(
+        s, local_ip, local_port, remote_ip, remote_port,
+        timeout=5.0, interface_name=None,
+        ):
+    """Open a raw connection to a peer with SYN retransmission."""
+
+    import secrets
+
+    if local_ip == "0.0.0.0":
+        local_ip = get_interface_ip(interface_name)
+
+    peer_ip = remote_ip
+    peer_port = remote_port
+    key = (peer_ip, peer_port)
+
+    # Generate a new Initial Sequence Number
+    initial_seq = secrets.randbits(32)
+    local_next = (initial_seq + 1) % (2**32)
+
+    pending = conn_struct(
+        client_ip=peer_ip,
+        client_port=peer_port,
+        server_ip=local_ip,
+        server_port=local_port,
+        state="SYN_SENT",
+        server_seq=initial_seq,
+        client_seq=0,
+        expected_final_ack=local_next,
+        last_activity=time.time(),
+    )
+
+    def send_handshake(seq, ack_seq=0, syn=0, ack=0):
+        tcp = build_tcp_packet(
+            local_ip, peer_ip, local_port, peer_port,
+            seq=seq,
+            ack_seq=ack_seq,
+            syn=syn,
+            ack=ack,
+        )
+
+        ip = build_ip_header(
+            local_ip,
+            peer_ip,
+            socket.IPPROTO_TCP,
+            len(tcp),
+        )
+
+        s.sendto(ip + tcp, (peer_ip, 0))
+
+    # Reuse the existing raw socket dispatcher
+    start_packet_dispatcher(s, local_port)
+
+    with connections_lock:
+        current = connections.get(key)
+
+        if current is not None:
+            raise ConnectionError(
+                f"Connection to {key} is not available"
+            )
+
+        connections[key] = pending
+
+    try:
+        packet_queue = get_packet_queue(key)
+
+        # SYN retransmission configuration
+        deadline = time.monotonic() + timeout
+        next_syn_time = time.monotonic()
+
+        rto = 0.5
+        max_rto = 2.0
+        attempts = 0
+
+        while True:
+            now = time.monotonic()
+
+            if now >= deadline:
+                raise TimeoutError(
+                    f"No SYN-ACK from {key} "
+                    f"after {attempts} attempts"
+                )
+
+            # Send SYN or retransmit SYN
+            if now >= next_syn_time:
+                send_handshake(initial_seq, syn=1)
+
+                attempts += 1
+
+                print(
+                    f"[connect_raw] SYN attempt={attempts}, "
+                    f"{local_ip}:{local_port} -> "
+                    f"{peer_ip}:{peer_port}, "
+                    f"seq={initial_seq}",
+                    flush=True,
+                )
+
+                next_syn_time = time.monotonic() + rto
+
+                # Exponential backoff
+                rto = min(rto * 2, max_rto)
+
+            # Wait until SYN-ACK arrives or retransmission is due
+            remaining = (
+                min(deadline, next_syn_time)
+                - time.monotonic()
+            )
+
+            if remaining <= 0:
+                continue
+
+            try:
+                packet, _ = packet_queue.get(
+                    timeout=remaining
+                )
+
+            except queue.Empty:
+                # Retransmit SYN instead of immediately failing
+                continue
+
+            # Validate IPv4 header
+            if len(packet) < 20 or (packet[0] >> 4) != 4:
+                continue
+
+            ihl = (packet[0] & 0x0F) * 4
+
+            if ihl < 20 or len(packet) < ihl + 20:
+                continue
+
+            # Parse TCP header
+            tcph = struct.unpack(
+                "!HHLLBBHHH",
+                packet[ihl:ihl + 20]
+            )
+
+            tcp_header_len = (tcph[4] >> 4) * 4
+
+            if (
+                tcp_header_len < 20
+                or len(packet) < ihl + tcp_header_len
+            ):
+                continue
+
+            # Validate SYN-ACK using the original helper
+            if not _is_valid_syn_ack(pending, packet, tcph):
+                print(
+                    f"[connect_raw] Ignored packet: "
+                    f"flags={hex(tcph[5])}, "
+                    f"seq={tcph[2]}, ack={tcph[3]}",
+                    flush=True,
+                )
+                continue
+
+            print(
+                f"[connect_raw] Valid SYN-ACK from {key}",
+                flush=True,
+            )
+
+            peer_next = (tcph[2] + 1) % (2**32)
+
+            # Initialize the original transport managers
+            established = _create_established_session(
+                pending,
+                peer_ip,
+                peer_port,
+                local_ip,
+                local_port,
+                peer_next,
+                local_next,
+                tcph[6],
+            )
+
+            with connections_lock:
+                if connections.get(key) is not pending:
+                    raise ConnectionError(
+                        f"Connection to {key} was closed"
+                    )
+
+                # Complete the three-way handshake
+                send_handshake(
+                    local_next,
+                    peer_next,
+                    ack=1,
+                )
+
+                connections[key] = established
+
+            print(
+                f"[connect_raw] ESTABLISHED: "
+                f"{local_ip}:{local_port} -> "
+                f"{peer_ip}:{peer_port}",
+                flush=True,
+            )
+
+            return established
+
+    finally:
+        # Remove pending connection if handshake failed
+        with connections_lock:
+            if connections.get(key) is pending:
+                del connections[key]
+                remove_packet_queue(key)
+
+
 
 def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: str = None) -> conn_struct:
     """
@@ -809,12 +1031,26 @@ def _process_sender_ack(s, session, ack_seq, window):
     return new_ack
 
 
-def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
+def run_conn_recv(s: socket.socket, conn_info: conn_struct, timeout=None) -> bytes:
     """Read contiguous stream bytes; HTTP framing belongs to the adapter.
 
     The connection lock allows only one packet consumer at a time.
     Application reads use the receive buffer lock and can run during a send.
     """
+    deadline = None
+    if timeout is not None:
+        if timeout<=0:
+            raise ValueError("timeout must be positive")
+        deadline = time.monotonic() + timeout
+
+    def wait_up_to(seconds):
+        if deadline is None:
+            return seconds
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Timed out waiting for peer data")
+        return min(seconds, remaining)
+    
     key = (conn_info.client_ip, conn_info.client_port)
     with connections_lock:
         session = connections.get(key)
@@ -823,7 +1059,11 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
             return b""
         packet_queue = get_packet_queue(key)
     receiver = session.recv_mgr
-    with receiver.recv_lock:
+    if deadline is None:
+        receiver.recv_lock.acquire()
+    elif not receiver.recv_lock.acquire(timeout=wait_up_to(timeout)):
+        raise TimeoutError("Timed out waiting for peer data")
+    try:
         while True:
             with connections_lock:
                 current = connections.get(key)
@@ -840,11 +1080,11 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                 return b""
             # Drain buffered bytes above even while sender waits for peer ACKs.
             # Only packet consumption and sender-state changes need this lock.
-            if not session.lock.acquire(timeout=0.05):
+            if not session.lock.acquire(timeout=wait_up_to(0.05)):
                 continue
             try:
                 try:
-                    packet, _ = packet_queue.get(timeout=0.2)
+                    packet, _ = packet_queue.get(timeout=wait_up_to(0.2))
                 except queue.Empty:
                     continue
                 with connections_lock:
@@ -881,6 +1121,8 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                         _send_receive_ack(s, session)
             finally:
                 session.lock.release()
+    finally:
+        receiver.recv_lock.release()
 
 
 def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> int:

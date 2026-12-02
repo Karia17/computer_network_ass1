@@ -111,6 +111,8 @@ class Response():
 
         #: A of Cookies the response headers.
         self.cookies = CaseInsensitiveDict()
+        self._set_cookie_headers = []
+
 
         #: The amount of time elapsed between sending the request
         self.elapsed = datetime.timedelta(0)
@@ -169,8 +171,9 @@ class Response():
             base_dir = BASE_DIR+"static/"
             self.headers['Content-Type']='image/{}'.format(sub_type)
         elif main_type == 'application':
-            base_dir = BASE_DIR+"apps/"
-            self.headers['Content-Type']='application/{}'.format(sub_type)
+            directory = "static/" if sub_type == "javascript" else "apps/"
+            base_dir = BASE_DIR + directory
+            self.headers["Content-Type"] = mime_type
         #
         #  TODO: process other mime_type
         #        application/xml       
@@ -208,7 +211,8 @@ class Response():
                 rel_path = rel_path[len(prefix):]
                 break
 
-        filepath = os.path.join(base_dir, rel_path)
+        base_real = os.path.realpath(base_dir)
+        filepath = os.path.realpath(os.path.join(base_dir,rel_path))
 
         print("[Response] Serving the object at location {}".format(filepath))
             #
@@ -216,6 +220,8 @@ class Response():
             #        store in the return value of content
             #
         try:
+            if os.path.commonpath([base_real,filepath]) != base_real:
+                return -1 , b""
             with open(filepath, "rb") as f:
                content = f.read()
         except Exception as e:
@@ -234,11 +240,49 @@ class Response():
         :rtypes bytes: encoded HTTP response header.
         """
         # Ensure _content is set
-        if not hasattr(self, '_content') or self._content is None:
+        if not hasattr(self, '_content') or self._content is None or self._content is False:
             self._content = b""
-        
+        elif isinstance(self._content,bytes):
+            self._content = self._content
+        elif isinstance(self._content,str):
+            self._content = self._content.encode("utf-8")
+        else:
+            raise TypeError(
+                "Response content must be bytes or string"
+            ) 
         content_length = len(self._content)
-        
+
+        status_code = self.status_code or 200
+
+        status_messages = {
+            200: "OK",
+            201: "Created",
+            202: "Accepted",
+            204: "No Content",
+            301: "Moved Permanently",
+            302: "Found",
+            303: "See Other",
+            304: "Not Modified",
+            400: "Bad Request",
+            401: "Unauthorized",
+            403: "Forbidden",
+            404: "Not Found",
+            405: "Method Not Allowed",
+            408: "Request Timeout",
+            409: "Conflict",
+            413: "Content Too Large",
+            415: "Unsupported Media Type",
+            429: "Too Many Requests",
+            500: "Internal Server Error",
+            503: "Service Unavailable",
+        }
+
+        reason = (
+            self.reason or status_messages.get(status_code, "Unknown")
+        )
+
+        status_line = f"HTTP/1.1 {status_code} {reason}\r\n"
+
         # Build response headers (not request headers!)
         headers = {
             "Cache-Control": "no-cache",
@@ -248,12 +292,31 @@ class Response():
             "Connection": "close",
             "Server": "Streaprous/1.0",
         }
-        
+
         # Build HTTP response header string
-        status_line = "HTTP/1.1 200 OK\r\n"
+        for key, value in self.headers.items():
+            if key.lower() not in ("content-length", "set-cookie"):
+                headers[key] = value
+        
         header_lines = []
         for key, value in headers.items():
+            key = str(key)
+            value = str(value)
+            if (
+                "\r" in key or "\n" in key
+                or "\r" in value or "\n" in value
+            ):
+                raise ValueError("Invalid HTTP header")
+
+            
             header_lines.append("{}: {}".format(key, value))
+
+        for cookie in self._set_cookie_headers:
+            if "\r" in cookie or "\n" in cookie:
+                raise ValueError("Invalid Set-Cookie")
+
+            header_lines.append(f"Set-Cookie: {cookie}")
+
         header_str = status_line + "\r\n".join(header_lines) + "\r\n\r\n"
         
         return header_str.encode('utf-8')
@@ -265,7 +328,6 @@ class Response():
 
         :rtype bytes: Encoded 404 response.
         """
-
         return (
                 "HTTP/1.1 404 Not Found\r\n"
                 "Accept-Ranges: bytes\r\n"
@@ -286,10 +348,6 @@ class Response():
 
         :rtype bytes: complete HTTP response using prepared headers and content.
         """
-        if not request or not request.path:
-            return self.build_notfound()
-
-        print("[Response] Start build response with req {}".format(request))
         if envelop_content is not None:
             import json
             if isinstance(envelop_content, bytes):
@@ -298,9 +356,18 @@ class Response():
                 content = envelop_content.encode("utf-8")
             else:
                 content = json.dumps(envelop_content).encode("utf-8")
-            self.headers["Content-Type"] = "application/json"
+
+            if isinstance(envelop_content,(dict,list)):
+                self.headers.setdefault(
+                    "Content-Type", "application/json"
+                )
             self._content = content
             return self.build_response_header(request) + content
+        if not request or not request.path:
+            return self.build_notfound()
+
+        print("[Response] Start build response with req {}".format(request))
+
 
         path = request.path
 
@@ -344,3 +411,78 @@ class Response():
         header_bytes = self.build_response_header(request)
         
         return header_bytes + content
+
+    def set_cookie(
+        self,
+        name,
+        value,
+        max_age=None,
+        http_only=True,
+        secure=False,
+        same_site="Lax",
+        path="/"
+    ):
+        name = str(name)
+        value = str(value)
+
+        # Basic validation for cookie name/value
+        if (
+            not name
+            or any(c in name for c in " \t\r\n;=,")
+            or any(c in value for c in "\r\n;,")
+            or any(c in path for c in "\r\n;")
+        ):
+            raise ValueError("Invalid Cookie")
+
+        if same_site not in ("Strict", "Lax", "None"):
+            raise ValueError("Invalid SameSite value")
+
+        if same_site == "None" and not secure:
+            raise ValueError(
+                "SameSite=None requires Secure"
+            )
+
+        cookie = f"{name}={value}"
+        cookie += f"; Path={path}"
+
+        if max_age is not None:
+            cookie += f"; Max-Age={int(max_age)}"
+
+        if http_only:
+            cookie += "; HttpOnly"
+
+        if secure:
+            cookie += "; Secure"
+
+        cookie += f"; SameSite={same_site}"
+
+        self._set_cookie_headers.append(cookie)
+        self.cookies[name] = value
+
+        return cookie
+
+    def delete_cookie(self, name, path="/"):
+        return self.set_cookie(
+            name=name,
+            value="",
+            max_age=0,
+            http_only=True,
+            secure=False,
+            same_site="Lax",
+            path=path
+        )
+
+    def require_basic_auth(self, realm="StreapRous"):
+        # Reject unsafe realm values
+        if any(c in realm for c in '\r\n"\\'):
+            raise ValueError("Invalid Basic realm")
+
+        self.status_code = 401
+
+        self.headers["WWW-Authenticate"] = (
+            f'Basic realm="{realm}"'
+        )
+
+        self.headers["Cache-Control"] = "no-store"
+
+        return None

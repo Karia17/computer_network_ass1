@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.docx
+*.pdf
+.vscode/
+AGENTS.md
+CO3094_streaprous_base_gốc
+
+# Local TV7 demo and QA
+/static/js/mock-api.js
+/tests/tv7/
