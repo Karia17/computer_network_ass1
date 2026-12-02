@@ -68,7 +68,7 @@ Rules:
 ## For tracker (Start tracker before starting any Peer)
 ### Run webapp Streaprous 
 ```bash
-sudo python3 start_sampleapp.py --server-ip 192.168.202.22 --server-port 8000 (sửa lại)
+sudo python3 start_sampleapp.py --server-ip 192.168.202.22 --server-port 8000
 ```
 Only 1 Tracker is required.
 
@@ -95,7 +95,7 @@ python3 start_proxy.py
 
 ### Access webapp using link: 
 ```text
-http://192.168.56.102:8080 (change IP to appropriate peer IP)
+http://192.168.56.102:8080/login.html (change IP to appropriate peer IP)
 ```
 Then login with corresponding username and password.
 
