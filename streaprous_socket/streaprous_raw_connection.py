@@ -472,90 +472,209 @@ def _is_valid_syn_ack(session, packet, tcph):
         and ack == (session.server_seq + 1) % (2**32)
     )
 
+
 def connect_raw(
         s, local_ip, local_port, remote_ip, remote_port,
         timeout=5.0, interface_name=None,
         ):
-    """Open a raw connection to a peer"""
+    """Open a raw connection to a peer with SYN retransmission."""
+
+    import secrets
+
     if local_ip == "0.0.0.0":
         local_ip = get_interface_ip(interface_name)
 
     peer_ip = remote_ip
     peer_port = remote_port
     key = (peer_ip, peer_port)
-    initial_seq = 100
+
+    # Generate a new Initial Sequence Number
+    initial_seq = secrets.randbits(32)
     local_next = (initial_seq + 1) % (2**32)
 
     pending = conn_struct(
-        client_ip = peer_ip,
-        client_port = peer_port,
-        server_ip = local_ip,
-        server_port = local_port,
-        state = "SYN_SENT",
-        server_seq = initial_seq,
-        client_seq = 0,
-        expected_final_ack = local_next,
-        last_activity = time.time(),
+        client_ip=peer_ip,
+        client_port=peer_port,
+        server_ip=local_ip,
+        server_port=local_port,
+        state="SYN_SENT",
+        server_seq=initial_seq,
+        client_seq=0,
+        expected_final_ack=local_next,
+        last_activity=time.time(),
     )
 
     def send_handshake(seq, ack_seq=0, syn=0, ack=0):
         tcp = build_tcp_packet(
             local_ip, peer_ip, local_port, peer_port,
-            seq=seq, ack_seq=ack_seq, syn=syn, ack=ack,
+            seq=seq,
+            ack_seq=ack_seq,
+            syn=syn,
+            ack=ack,
         )
-        ip = build_ip_header(local_ip, peer_ip, socket.IPPROTO_TCP, len(tcp))
+
+        ip = build_ip_header(
+            local_ip,
+            peer_ip,
+            socket.IPPROTO_TCP,
+            len(tcp),
+        )
+
         s.sendto(ip + tcp, (peer_ip, 0))
 
+    # Reuse the existing raw socket dispatcher
     start_packet_dispatcher(s, local_port)
+
     with connections_lock:
         current = connections.get(key)
+
         if current is not None:
-            raise ConnectionError(f"Connection to {key} is not available")
+            raise ConnectionError(
+                f"Connection to {key} is not available"
+            )
+
         connections[key] = pending
 
     try:
         packet_queue = get_packet_queue(key)
-        send_handshake(initial_seq, syn=1)
+
+        # SYN retransmission configuration
         deadline = time.monotonic() + timeout
+        next_syn_time = time.monotonic()
+
+        rto = 0.5
+        max_rto = 2.0
+        attempts = 0
 
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(f"No SYN_ACK from {key}")
-            try:
-                packet,_= packet_queue.get(timeout=remaining)
-            except queue.Empty:
-                raise TimeoutError(f"No SYN-ACK from {key}")
+            now = time.monotonic()
 
+            if now >= deadline:
+                raise TimeoutError(
+                    f"No SYN-ACK from {key} "
+                    f"after {attempts} attempts"
+                )
+
+            # Send SYN or retransmit SYN
+            if now >= next_syn_time:
+                send_handshake(initial_seq, syn=1)
+
+                attempts += 1
+
+                print(
+                    f"[connect_raw] SYN attempt={attempts}, "
+                    f"{local_ip}:{local_port} -> "
+                    f"{peer_ip}:{peer_port}, "
+                    f"seq={initial_seq}",
+                    flush=True,
+                )
+
+                next_syn_time = time.monotonic() + rto
+
+                # Exponential backoff
+                rto = min(rto * 2, max_rto)
+
+            # Wait until SYN-ACK arrives or retransmission is due
+            remaining = (
+                min(deadline, next_syn_time)
+                - time.monotonic()
+            )
+
+            if remaining <= 0:
+                continue
+
+            try:
+                packet, _ = packet_queue.get(
+                    timeout=remaining
+                )
+
+            except queue.Empty:
+                # Retransmit SYN instead of immediately failing
+                continue
+
+            # Validate IPv4 header
             if len(packet) < 20 or (packet[0] >> 4) != 4:
                 continue
-            ihl = (packet[0] & 0x0F)*4
+
+            ihl = (packet[0] & 0x0F) * 4
+
             if ihl < 20 or len(packet) < ihl + 20:
                 continue
 
-            tcph = struct.unpack("!HHLLBBHHH", packet[ihl:ihl+20])
-            tcp_header_len = (tcph[4] >> 4)*4
-            if tcp_header_len < 20 or len(packet) < ihl + tcp_header_len:
-                continue
-            if not _is_valid_syn_ack(pending, packet, tcph):
+            # Parse TCP header
+            tcph = struct.unpack(
+                "!HHLLBBHHH",
+                packet[ihl:ihl + 20]
+            )
+
+            tcp_header_len = (tcph[4] >> 4) * 4
+
+            if (
+                tcp_header_len < 20
+                or len(packet) < ihl + tcp_header_len
+            ):
                 continue
 
-            peer_next = (tcph[2] + 1) % (2**32)
-            established = _create_established_session(
-                pending, peer_ip, peer_port, local_ip, local_port,
-                peer_next, local_next, tcph[6],
+            # Validate SYN-ACK using the original helper
+            if not _is_valid_syn_ack(pending, packet, tcph):
+                print(
+                    f"[connect_raw] Ignored packet: "
+                    f"flags={hex(tcph[5])}, "
+                    f"seq={tcph[2]}, ack={tcph[3]}",
+                    flush=True,
+                )
+                continue
+
+            print(
+                f"[connect_raw] Valid SYN-ACK from {key}",
+                flush=True,
             )
+
+            peer_next = (tcph[2] + 1) % (2**32)
+
+            # Initialize the original transport managers
+            established = _create_established_session(
+                pending,
+                peer_ip,
+                peer_port,
+                local_ip,
+                local_port,
+                peer_next,
+                local_next,
+                tcph[6],
+            )
+
             with connections_lock:
                 if connections.get(key) is not pending:
-                    raise ConnectionError(f"Connection to {key} was closed")
-                send_handshake(local_next, peer_next, ack=1)
+                    raise ConnectionError(
+                        f"Connection to {key} was closed"
+                    )
+
+                # Complete the three-way handshake
+                send_handshake(
+                    local_next,
+                    peer_next,
+                    ack=1,
+                )
+
                 connections[key] = established
+
+            print(
+                f"[connect_raw] ESTABLISHED: "
+                f"{local_ip}:{local_port} -> "
+                f"{peer_ip}:{peer_port}",
+                flush=True,
+            )
+
             return established
+
     finally:
+        # Remove pending connection if handshake failed
         with connections_lock:
             if connections.get(key) is pending:
                 del connections[key]
                 remove_packet_queue(key)
+
 
 
 def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: str = None) -> conn_struct:
