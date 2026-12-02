@@ -76,7 +76,8 @@ conn_struct = namedtuple('conn_struct', [
     'recv_mgr',
     'lock',
     'flow_sender',
-], defaults=(None, None, None, None, None))
+],)
+conn_struct.__new__.__defaults__ = (None, None, None, None, None)
 
 
 # Global table to manage multiple connection
